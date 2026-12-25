@@ -6,8 +6,8 @@ import { detectCrash } from "../../lib/crash";
 import { cleanIpcError, transferLabel } from "../../lib/format";
 import type { CoreState } from "./useCore";
 
-export function useInstances(deps: Pick<CoreState, "assertNotLaunching" | "busy" | "instanceTab" | "isLaunching" | "lang" | "launchingIds" | "refresh" | "say" | "section" | "selected" | "selectedId" | "setBootstrap" | "setBusy" | "setInstanceStatus" | "setLaunchingIds" | "setSelectedId" | "setSettingsDraft" | "setStatus" | "switchSection" | "t" | "tRef" | "update">) {
-  const { assertNotLaunching, busy, instanceTab, isLaunching, lang, launchingIds, refresh, say, section, selected, selectedId, setBootstrap, setBusy, setInstanceStatus, setLaunchingIds, setSelectedId, setSettingsDraft, setStatus, switchSection, t, tRef, update } = deps;
+export function useInstances(deps: Pick<CoreState, "assertNotLaunching" | "busy" | "instanceTab" | "isLaunching" | "lang" | "launchingIds" | "mrpackProgress" | "refresh" | "say" | "section" | "selected" | "selectedId" | "setBootstrap" | "setBusy" | "setInstanceStatus" | "setLaunchingIds" | "setMrpackProgress" | "setSelectedId" | "setStatus" | "switchSection" | "syncSettingsDraft" | "t" | "tRef" | "update">) {
+  const { assertNotLaunching, busy, instanceTab, isLaunching, lang, launchingIds, mrpackProgress, refresh, say, section, selected, selectedId, setBootstrap, setBusy, setInstanceStatus, setLaunchingIds, setMrpackProgress, setSelectedId, setStatus, switchSection, syncSettingsDraft, t, tRef, update } = deps;
   const [runningIds, setRunningIds] = useState<string[]>([]);
 
   const [instanceLogs, setInstanceLogs] = useState<InstanceLogsResult | null>(null);
@@ -22,8 +22,6 @@ export function useInstances(deps: Pick<CoreState, "assertNotLaunching" | "busy"
 
   const [exportModal, setExportModal] = useState<{ entries: Array<{ name: string; isDir: boolean; size: number; modified: string | null }>; checked: Record<string, boolean> } | null>(null);
 
-  const [mrpackProgress, setMrpackProgress] = useState<Record<string, { done: number; total: number }>>({});
-
   useEffect(() => {
     if (!confirmDelete) return;
     const onKey = (event: KeyboardEvent) => {
@@ -35,7 +33,7 @@ export function useInstances(deps: Pick<CoreState, "assertNotLaunching" | "busy"
 
   useEffect(() => {
     return getLauncherApi().onMrpackProgress((update) => {
-      setMrpackProgress((current) => ({ ...current, [update.instanceId]: { done: update.done, total: update.total } }));
+      setMrpackProgress((current) => current[update.instanceId] ? { ...current, [update.instanceId]: { done: update.done, total: update.total } } : current);
     });
   }, []);
 
@@ -49,6 +47,7 @@ export function useInstances(deps: Pick<CoreState, "assertNotLaunching" | "busy"
     const short = filePath.split(/[\\/]/).pop() ?? filePath;
     setStatus(t(`Importing ${short}...`, `Импорт: ${short}...`));
     let startedId: string | null = null;
+    let released = false;
     try {
       const started = await getLauncherApi().importMrpackStart(filePath);
       startedId = started.instance.id;
@@ -58,6 +57,8 @@ export function useInstances(deps: Pick<CoreState, "assertNotLaunching" | "busy"
       setMrpackProgress((current) => ({ ...current, [started.instance.id]: { done: 0, total: started.totalFiles } }));
       setInstanceStatus((current) => ({ ...current, [started.instance.id]: t(`Importing ${started.instance.name}... 0%`, `Импорт: ${started.instance.name}... 0%`) }));
       setStatus(t(`Importing ${started.instance.name}... 0%`, `Импорт: ${started.instance.name}... 0%`));
+      released = true;
+      setBusy(false);
       try {
         await getLauncherApi().importMrpackFiles(started.instance.id);
         await refresh({ setReadyStatus: false });
@@ -78,16 +79,16 @@ export function useInstances(deps: Pick<CoreState, "assertNotLaunching" | "busy"
         setInstanceStatus((current) => ({ ...current, [sid]: message }));
         const fresh = await getLauncherApi().getBootstrap().catch(() => null);
         if (fresh) {
+          syncSettingsDraft(fresh.settings);
           setBootstrap(fresh);
-          setSettingsDraft(fresh.settings);
           if (!fresh.instances.some((item) => item.id === sid)) {
-            setSelectedId(fresh.activeInstanceId ?? fresh.instances[0]?.id ?? null);
+            setSelectedId((current) => current === sid ? fresh.activeInstanceId ?? fresh.instances[0]?.id ?? null : current);
           }
         }
       }
       setStatus(message);
     } finally {
-      setBusy(false);
+      if (!released) setBusy(false);
     }
   }
 
@@ -268,6 +269,10 @@ export function useInstances(deps: Pick<CoreState, "assertNotLaunching" | "busy"
 
   async function launchInstanceById(instance: LauncherInstance, quickPlay?: QuickPlayTarget): Promise<void> {
     if (launchingIds.includes(instance.id)) return;
+    if (mrpackProgress[instance.id]) {
+      setStatus(t(`Wait until the modpack is installed into ${instance.name}`, `Дождитесь завершения установки сборки: ${instance.name}`));
+      return;
+    }
     const targetId = instance.id;
     const targetGameVersion = instance.gameVersion;
     setLaunchingIds((current) => [...current, targetId]);
@@ -395,10 +400,9 @@ export function useInstances(deps: Pick<CoreState, "assertNotLaunching" | "busy"
   }
 
   async function finishModpackToInstance(instanceId: string, instanceName: string, skipped?: string[]): Promise<void> {
-    setBusy(true);
+    setMrpackProgress((current) => ({ ...current, [instanceId]: { done: 0, total: 0 } }));
     try {
       await refresh({ setReadyStatus: false });
-      setMrpackProgress((current) => ({ ...current, [instanceId]: { done: 0, total: 0 } }));
       setInstanceStatus((current) => ({ ...current, [instanceId]: t(`Importing into ${instanceName}...`, `Импорт в ${instanceName}...`) }));
       await getLauncherApi().importMrpackFiles(instanceId);
       await refresh({ setReadyStatus: false });
@@ -415,7 +419,6 @@ export function useInstances(deps: Pick<CoreState, "assertNotLaunching" | "busy"
         delete next[instanceId];
         return next;
       });
-      setBusy(false);
     }
   }
 
@@ -467,8 +470,6 @@ export function useInstances(deps: Pick<CoreState, "assertNotLaunching" | "busy"
     setModpackTarget,
     exportModal,
     setExportModal,
-    mrpackProgress,
-    setMrpackProgress,
     importMrpackByPath,
     importMrpackRef,
     downloadingIds,

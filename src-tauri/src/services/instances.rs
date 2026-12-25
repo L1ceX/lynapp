@@ -16,12 +16,15 @@ use crate::types::{
 use chrono::{DateTime, Utc};
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -29,6 +32,8 @@ use uuid::Uuid;
 
 static COPY_SUFFIX_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)(?:\s*\((?:copy|копия)(?:\s+\d+)?\))+$").unwrap());
+static SESSION_TOKEN_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"token:[A-Za-z0-9._\-]{16,}(?::[0-9A-Fa-f\-]{32,36})?").unwrap());
 static CRASH_DESC_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?im)^Description:\s*(.+)$").unwrap());
 static CRASH_EXC_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?im)^([a-zA-Z0-9_.$]+(?:Exception|Error)(?::\s*(.+))?)$").unwrap()
@@ -88,12 +93,27 @@ pub fn parse_jvm_flags(input: Option<&str>) -> Vec<String> {
     args
 }
 
+fn redact_session_tokens(text: String) -> String {
+    match SESSION_TOKEN_RE.replace_all(&text, "token:<redacted>") {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(clean) => clean,
+    }
+}
+
 fn redact_launch_args(args: &[String]) -> Vec<String> {
     let secrets = ["--accessToken", "--clientId", "--xuid", "--uuid", "--session"];
+    let access_token = args
+        .windows(2)
+        .find(|pair| pair[0] == "--accessToken")
+        .map(|pair| pair[1].as_str())
+        .filter(|token| token.len() >= 16);
     args.iter()
         .enumerate()
         .map(|(i, arg)| {
-            if i > 0 && secrets.contains(&args[i - 1].as_str()) {
+            let named = i > 0 && secrets.contains(&args[i - 1].as_str());
+            let embedded = arg.starts_with("token:")
+                || access_token.is_some_and(|token| arg.contains(token));
+            if named || embedded {
                 "<redacted>".to_string()
             } else {
                 arg.clone()
@@ -141,7 +161,44 @@ pub fn is_java_process_alive(pid: u32) -> bool {
     }
 }
 
-fn kill_process_tree(pid: u32) {
+pub fn is_instance_process_alive(pid: u32, instance: &LauncherInstance) -> bool {
+    if !is_java_process_alive(pid) {
+        return false;
+    }
+    let target = Pid::from_u32(pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[target]),
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    let Some(process) = sys.process(target) else {
+        return false;
+    };
+    let cmd = process.cmd();
+    if cmd.is_empty() {
+        return true;
+    }
+    let id = instance.id.to_lowercase();
+    let directory = instance.directory.to_lowercase();
+    cmd.iter().any(|arg| {
+        let arg = arg.to_string_lossy().to_lowercase();
+        (!id.is_empty() && arg.contains(&id)) || (!directory.is_empty() && arg.contains(&directory))
+    })
+}
+
+fn wait_for_exit(pid: u32, limit: Duration) -> bool {
+    let started = Instant::now();
+    while is_java_process_alive(pid) {
+        if started.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    true
+}
+
+fn kill_process_tree(pid: u32) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -149,17 +206,39 @@ fn kill_process_tree(pid: u32) {
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .creation_flags(0x08000000)
             .status();
+        wait_for_exit(pid, Duration::from_secs(5))
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("kill")
-            .args(["-TERM", &format!("-{pid}")])
-            .status();
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .status();
+        let send = |signal: &str| {
+            let group_sent = Command::new("kill")
+                .args([signal, "--", &format!("-{pid}")])
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !group_sent {
+                let _ = Command::new("kill")
+                    .args([signal, &pid.to_string()])
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        };
+        send("-TERM");
+        if wait_for_exit(pid, Duration::from_secs(10)) {
+            return true;
+        }
+        send("-KILL");
+        wait_for_exit(pid, Duration::from_secs(3))
     }
+}
+
+fn stop_failed_message() -> String {
+    tr(
+        "Could not stop the game. Close it manually and try again.",
+        "Не удалось остановить игру. Закройте её вручную и попробуйте снова.",
+    )
+    .to_string()
 }
 
 fn copy_dir_filtered(src: &Path, dst: &Path, root: &Path) -> Result<(), String> {
@@ -1051,6 +1130,11 @@ impl InstanceService {
                 cmd.creation_flags(0x08000000);
             }
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
 
         let mut child = cmd.spawn().map_err(|e| {
             tr_string(
@@ -1148,9 +1232,12 @@ impl InstanceService {
         let data = self.store.get_data().await;
         if let Some(&pid) = data.running_processes.get(id) {
             if is_java_process_alive(pid) {
-                tokio::task::spawn_blocking(move || kill_process_tree(pid))
+                let stopped = tokio::task::spawn_blocking(move || kill_process_tree(pid))
                     .await
                     .map_err(|e| e.to_string())?;
+                if !stopped {
+                    return Err(stop_failed_message());
+                }
                 let id_owned = id.to_string();
                 let _ = self
                     .store
@@ -1206,9 +1293,12 @@ impl InstanceService {
                 pid: None,
             });
         }
-        tokio::task::spawn_blocking(move || kill_process_tree(pid))
+        let stopped = tokio::task::spawn_blocking(move || kill_process_tree(pid))
             .await
             .map_err(|e| e.to_string())?;
+        if !stopped {
+            return Err(stop_failed_message());
+        }
         let id_owned = id.to_string();
         let _ = self
             .store
@@ -1246,8 +1336,8 @@ impl InstanceService {
             );
             let crash = read_newest_crash(&dir, mtime);
             InstanceLogsResult {
-                log,
-                plan,
+                log: redact_session_tokens(log),
+                plan: redact_session_tokens(plan),
                 has_log,
                 crash,
             }

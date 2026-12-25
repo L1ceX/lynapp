@@ -3,6 +3,7 @@ use crate::i18n::{set_main_language, tr};
 use crate::paths::{
     get_instances_root, get_launcher_root, get_store_path, reconcile_instance_directories,
 };
+use crate::services::instances::is_instance_process_alive;
 use crate::types::{
     default_theme_map, AccountState, AccountsState, EffectsSettings, LauncherData,
     LauncherSettings, VersionTypeFilter,
@@ -284,7 +285,7 @@ fn normalize_data(mut data: LauncherData, app_version: &str) -> LauncherData {
     if !matches!(data.settings.after_launch.as_str(), "keep" | "hide" | "close") {
         data.settings.after_launch = "keep".to_string();
     }
-    if data.settings.language != "ru" && data.settings.language != "en" {
+    if data.settings.language != "ru" && data.settings.language != "en" && data.settings.language != "be" {
         data.settings.language = "en".to_string();
     }
     for inst in &mut data.instances {
@@ -297,7 +298,13 @@ fn normalize_data(mut data: LauncherData, app_version: &str) -> LauncherData {
     } else if !data.accounts.is_empty() {
         data.active_account_id = data.accounts.first().map(|a| a.id.clone());
     }
-    data.running_processes.clear();
+    let instances = &data.instances;
+    data.running_processes.retain(|id, pid| {
+        instances
+            .iter()
+            .find(|i| &i.id == id)
+            .is_some_and(|instance| is_instance_process_alive(*pid, instance))
+    });
     data
 }
 

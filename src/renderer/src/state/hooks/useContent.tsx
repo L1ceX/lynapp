@@ -49,6 +49,8 @@ export interface ModDetailsState {
 
 const UPDATE_CONCURRENCY = 4;
 
+const SEARCH_DELAY_MS = 350;
+
 const CONTENT_SCROLL_GAP = 24;
 
 function contentKey(kind: string, fileName: string): string {
@@ -81,9 +83,10 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
       if (modResults.length === 0) contentAutoKey.current = "";
       return;
     }
+    clearSearchTimer();
     searchSeqRef.current += 1;
     activeSearchRef.current = null;
-    if (busyOpsRef.current === 0) setBusy(false);
+    setSearching(false);
     setContentExiting(true);
     contentTimer.current = window.setTimeout(() => {
       const next = pendingSwitchRef.current;
@@ -119,6 +122,30 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
 
   const [modQuery, setModQuery] = useState("");
 
+  const [searching, setSearching] = useState(false);
+
+  const searchTimer = useRef<number | null>(null);
+
+  const latestSearchRef = useRef<() => void>(() => undefined);
+
+  function clearSearchTimer(): void {
+    if (searchTimer.current === null) return;
+    window.clearTimeout(searchTimer.current);
+    searchTimer.current = null;
+  }
+
+  function changeModQuery(next: string): void {
+    setModQuery(next);
+    if (next.trim() === modQuery.trim()) return;
+    clearSearchTimer();
+    searchTimer.current = window.setTimeout(() => {
+      searchTimer.current = null;
+      latestSearchRef.current();
+    }, SEARCH_DELAY_MS);
+  }
+
+  useEffect(() => clearSearchTimer, []);
+
   const [modResults, setModResults] = useState<ModSearchResult[]>([]);
 
   const [contentSort, setContentSort] = useState<ModSortIndex>("relevance");
@@ -153,7 +180,7 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
 
   const [updateAllProgress, setUpdateAllProgress] = useState<{ instanceId: string; done: number; total: number } | null>(null);
 
-  const updatingAllRef = useRef(false);
+  const updatingAllRef = useRef<string | null>(null);
 
   const [versionPicker, setVersionPicker] = useState<VersionPickerState | null>(null);
 
@@ -182,8 +209,6 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
 
   const activeSearchRef = useRef<number | null>(null);
 
-  const busyOpsRef = useRef(0);
-
   const localSeqRef = useRef(0);
 
   const updatesSeqRef = useRef(0);
@@ -191,15 +216,11 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
   const skipResetSearchRef = useRef(false);
 
   function beginBusyOp(): void {
-    busyOpsRef.current += 1;
     setBusy(true);
   }
 
   function endBusyOp(): void {
-    busyOpsRef.current = Math.max(0, busyOpsRef.current - 1);
-    if (busyOpsRef.current === 0 && activeSearchRef.current === null) {
-      setBusy(false);
-    }
+    setBusy(false);
   }
 
   async function importDroppedContent(paths: string[]): Promise<void> {
@@ -336,16 +357,22 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
     return selected?.mods.find((mod) => mod.fileName !== undefined && contentKey(mod.projectType ?? "mod", mod.fileName) === contentKey(item.kind, item.fileName));
   }
 
+  function updateCheckFailedText(): string {
+    return t("Some updates could not be checked. Check your internet connection and try again.", "Не все обновления удалось проверить. Проверьте подключение к интернету и попробуйте снова.");
+  }
+
   async function checkUpdates(instanceId: string): Promise<void> {
     const seq = ++updatesSeqRef.current;
     setCheckingUpdates(true);
     try {
-      const list = await getLauncherApi().checkContentUpdates(instanceId);
+      const report = await getLauncherApi().checkContentUpdates(instanceId);
       if (selectedIdRef.current !== instanceId || updatesSeqRef.current !== seq) return;
-      setUpdateInfo(Object.fromEntries(list.map((info) => [contentKey(info.projectType, info.fileName), info])));
+      setUpdateInfo(Object.fromEntries(report.items.map((info) => [contentKey(info.projectType, info.fileName), info])));
+      if (report.incomplete) say(updateCheckFailedText(), instanceId);
     } catch {
       if (selectedIdRef.current === instanceId && updatesSeqRef.current === seq) {
         setUpdateInfo({});
+        say(updateCheckFailedText(), instanceId);
       }
     } finally {
       if (updatesSeqRef.current === seq) {
@@ -412,7 +439,7 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
     if (!total) return;
     let finished = 0;
     let done = 0;
-    updatingAllRef.current = true;
+    updatingAllRef.current = instanceId;
     setUpdateAllProgress({ instanceId, done: 0, total });
     say(t(`Updating 0 of ${total}...`, `Обновление: 0 из ${total}...`), instanceId);
     const worker = async (): Promise<void> => {
@@ -426,10 +453,11 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
     try {
       await Promise.all(Array.from({ length: Math.min(UPDATE_CONCURRENCY, total) }, worker));
       if (selectedIdRef.current === instanceId) {
-        setLocalContent(await getLauncherApi().getLocalContent(instanceId).catch(() => localContent));
+        const list = await getLauncherApi().getLocalContent(instanceId).catch(() => null);
+        if (list && selectedIdRef.current === instanceId) setLocalContent(list);
       }
     } finally {
-      updatingAllRef.current = false;
+      updatingAllRef.current = null;
       setUpdateAllProgress(null);
     }
     say(t(`Updated ${done} of ${total}`, `Обновлено: ${done} из ${total}`), instanceId);
@@ -546,7 +574,8 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
       });
       setBootstrap((current) => current ? { ...current, instances: current.instances.map((entry) => entry.id === updated.id ? updated : entry) } : current);
       if (refreshFiles && selectedIdRef.current === instanceId) {
-        setLocalContent(await getLauncherApi().getLocalContent(instanceId));
+        const list = await getLauncherApi().getLocalContent(instanceId);
+        if (selectedIdRef.current === instanceId) setLocalContent(list);
       }
       if (installedDeps > 0) {
         say(t(`Installed ${title} ${targetVersion.versionNumber} (+${installedDeps} ${installedDeps === 1 ? "dependency" : "dependencies"})`, `Установлено: ${title} ${targetVersion.versionNumber} (+ зависимостей: ${installedDeps})`), instanceId);
@@ -738,9 +767,11 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
     if (skipResetSearchRef.current) {
       skipResetSearchRef.current = false;
     } else {
+      clearSearchTimer();
+      contentAutoKey.current = "";
       searchSeqRef.current += 1;
       activeSearchRef.current = null;
-      if (busyOpsRef.current === 0) setBusy(false);
+      setSearching(false);
       setTotalHits(0);
       setModResults([]);
       setVersionUnlocked(false);
@@ -764,7 +795,7 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
   }, [selectedId, contentType, contentProvider]);
 
   useEffect(() => {
-    if (instanceTab !== "content" || !selectedId || busy) return;
+    if (instanceTab !== "content" || !selectedId || searching) return;
     const key = `${selectedId}|${contentType}|${contentProvider}`;
     if (contentAutoKey.current === key || modResults.length > 0) return;
     contentAutoKey.current = key;
@@ -798,7 +829,7 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
   }, [selectedId]);
 
   useEffect(() => {
-    if (instanceTab !== "files" || !selectedId || updatingAllRef.current) return;
+    if (instanceTab !== "files" || !selectedId || updatingAllRef.current === selectedId) return;
     void checkUpdates(selectedId);
   }, [instanceTab, selectedId, selected?.updatedAt]);
 
@@ -859,6 +890,7 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
 
   async function runContentSearch(overrides: Partial<ContentQuery> & { query?: string; projectType?: ModrinthProjectType } = {}): Promise<void> {
     if (!selected) return setStatus(t("Select an instance first", "Сначала выберите инстанцию"));
+    clearSearchTimer();
     const targetType = overrides.projectType ?? contentType;
     const targetQuery = overrides.query ?? modQuery;
     const query = currentContentQuery(overrides, targetType);
@@ -874,7 +906,7 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
       setTotalHits(0);
       return;
     }
-    setBusy(true);
+    setSearching(true);
     activeSearchRef.current = seq;
     try {
       const response = await getLauncherApi().searchMods({
@@ -907,10 +939,12 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
     } finally {
       if (activeSearchRef.current === seq) {
         activeSearchRef.current = null;
-        if (busyOpsRef.current === 0) setBusy(false);
+        setSearching(false);
       }
     }
   }
+
+  latestSearchRef.current = () => void runContentSearch({ page: 1 });
 
   function searchCatalog(query: string, projectType: ModrinthProjectType = "mod"): void {
     clearContentSwitch();
@@ -1096,6 +1130,8 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
     setContentType,
     modQuery,
     setModQuery,
+    changeModQuery,
+    searching,
     modResults,
     setModResults,
     contentSort,

@@ -19,7 +19,7 @@ use crate::store::{
 };
 use crate::types::{
     AccountsState, AddCustomFontResult, BootstrapState, CapeInfo, ContentImportResult,
-    ContentUpdateInfo, CreateInstancePayload, CustomFontInfo, DownloadModpackPayload,
+    ContentUpdateReport, CreateInstancePayload, CustomFontInfo, DownloadModpackPayload,
     ElySkinResult, ExportEntry, ExternalImportResult, ExternalLauncher, GameVersionInfo,
     GoogleFontInfo, InstallModPayload, InstanceLogsResult, JavaInstallation, LaunchResult,
     LauncherInstance,
@@ -167,6 +167,7 @@ pub async fn update_instance(
 
 #[tauri::command]
 pub async fn remove_instance(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    state.modpacks.assert_not_importing(&id).await?;
     state.instances.remove(&id).await
 }
 
@@ -175,6 +176,7 @@ pub async fn duplicate_instance(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<LauncherInstance, String> {
+    state.modpacks.assert_not_importing(&id).await?;
     state.instances.duplicate(&id).await
 }
 
@@ -190,6 +192,7 @@ pub async fn launch_instance(
     id: String,
     quick_play: Option<QuickPlayTarget>,
 ) -> Result<LaunchResult, String> {
+    state.modpacks.assert_not_importing(&id).await?;
     state.instances.launch(&app, &id, quick_play).await
 }
 
@@ -610,7 +613,7 @@ pub async fn get_mod_details(
 pub async fn check_content_updates(
     state: State<'_, AppState>,
     instance_id: String,
-) -> Result<Vec<ContentUpdateInfo>, String> {
+) -> Result<ContentUpdateReport, String> {
     state.mods.check_updates(&instance_id).await
 }
 

@@ -2,7 +2,7 @@ import type {
   AccountsState,
   AddCustomFontResult,
   ContentImportResult,
-  ContentUpdateInfo,
+  ContentUpdateReport,
   CustomFontInfo,
   ExternalImportProgress,
   ExternalImportResult,
@@ -313,7 +313,7 @@ export interface LauncherApi {
   importLocalContent(instanceId: string, paths: string[]): Promise<ContentImportResult>;
   listModVersions(instanceId: string, projectId: string, projectType: ModrinthProjectType, provider?: ModProvider): Promise<ModVersionInfo[]>;
   getModDetails(projectId: string, projectType: ModrinthProjectType, provider: ModProvider): Promise<ModProjectDetails>;
-  checkContentUpdates(instanceId: string): Promise<ContentUpdateInfo[]>;
+  checkContentUpdates(instanceId: string): Promise<ContentUpdateReport>;
   listWorlds(instanceId: string): Promise<WorldInfo[]>;
   backupWorld(instanceId: string, folderName: string): Promise<WorldInfo[]>;
   restoreWorldBackup(instanceId: string, folderName: string, backupId: string): Promise<WorldInfo[]>;

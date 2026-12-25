@@ -694,6 +694,13 @@ pub struct ContentUpdateInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ContentUpdateReport {
+    pub items: Vec<ContentUpdateInfo>,
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModGalleryItem {
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]

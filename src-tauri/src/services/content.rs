@@ -3,6 +3,7 @@ use crate::services::curseforge::{curseforge_available, project_type_for_class, 
 use crate::services::hashes::{
     cf_fingerprint_cached, file_meta_stamp, parallel_map, sha1_cached, write_content_manifest,
 };
+use crate::services::mods::content_file_error;
 use crate::services::ziputil::list_zip_entries;
 use crate::store::JsonStore;
 use crate::types::{
@@ -70,12 +71,13 @@ fn kind_ext(kind: &str) -> &'static str {
 }
 
 fn strip_disabled(name: &str) -> (&str, bool) {
-    if name.len() >= DISABLED_SUFFIX.len()
-        && name[name.len() - DISABLED_SUFFIX.len()..].eq_ignore_ascii_case(DISABLED_SUFFIX)
-    {
-        (&name[..name.len() - DISABLED_SUFFIX.len()], false)
-    } else {
-        (name, true)
+    let split = name
+        .len()
+        .checked_sub(DISABLED_SUFFIX.len())
+        .and_then(|at| name.split_at_checked(at));
+    match split {
+        Some((base, tail)) if tail.eq_ignore_ascii_case(DISABLED_SUFFIX) => (base, false),
+        _ => (name, true),
     }
 }
 
@@ -988,10 +990,15 @@ impl ContentService {
             )?;
             if let Some((found_kind, dir, actual_name)) = loc {
                 let full = dir.join(&actual_name);
-                if full.is_dir() {
-                    let _ = fs::remove_dir_all(&full);
+                let removed = if full.is_dir() {
+                    fs::remove_dir_all(&full)
                 } else {
-                    let _ = fs::remove_file(&full);
+                    fs::remove_file(&full)
+                };
+                if let Err(e) = removed {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(content_file_error(&actual_name, &e));
+                    }
                 }
                 return Ok(Some((found_kind, actual_name)));
             }
@@ -1336,16 +1343,20 @@ impl ContentService {
                         .await
                     {
                         Ok(r) if r.status().is_success() => {
-                            r.json::<HashMap<String, Value>>().await.unwrap_or_default()
+                            r.json::<HashMap<String, Value>>().await.ok()
                         }
-                        _ => HashMap::new(),
+                        _ => None,
                     }
                 }
             })
             .collect();
         let mut versions: HashMap<String, Value> = HashMap::new();
+        let mut modrinth_ok = true;
         for part in join_all(version_futs).await {
-            versions.extend(part);
+            match part {
+                Some(found) => versions.extend(found),
+                None => modrinth_ok = false,
+            }
         }
 
         let proj_ids: Vec<String> = versions
@@ -1461,9 +1472,10 @@ impl ContentService {
             .unwrap_or_default();
 
             let fp_list: Vec<u32> = fps.values().copied().collect();
-            let cf_matches = self.curseforge.match_fingerprints(&fp_list).await;
+            let (cf_matches, curseforge_ok) = self.curseforge.match_fingerprints(&fp_list).await;
+            let miss_checked_at = if modrinth_ok && curseforge_ok { now_ms } else { 0 };
             let mod_ids: Vec<u64> = cf_matches.values().map(|m| m.id).collect();
-            let cf_mods = self.curseforge.get_mods_by_ids(&mod_ids).await;
+            let (cf_mods, _) = self.curseforge.get_mods_by_ids(&mod_ids).await;
             for idx in unmatched_idx {
                 let u = &to_lookup[idx];
                 let hit = fps.get(&idx).and_then(|fp| cf_matches.get(fp));
@@ -1498,7 +1510,7 @@ impl ContentService {
                         HashCacheEntry {
                             sha1: u.sha1.clone(),
                             project_id: None,
-                            checked_at: now_ms,
+                            checked_at: miss_checked_at,
                             cf_checked: true,
                         },
                     );
@@ -1512,7 +1524,7 @@ impl ContentService {
                     HashCacheEntry {
                         sha1: u.sha1.clone(),
                         project_id: None,
-                        checked_at: now_ms,
+                        checked_at: if modrinth_ok { now_ms } else { 0 },
                         cf_checked: false,
                     },
                 );

@@ -6,7 +6,7 @@ use crate::services::hashes::{
 };
 use crate::store::JsonStore;
 use crate::types::{
-    ContentIncompatibility, ContentUpdateInfo, DownloadModpackPayload, InstallModPayload,
+    ContentIncompatibility, ContentUpdateInfo, ContentUpdateReport, DownloadModpackPayload, InstallModPayload,
     InstalledMod, LauncherInstance, ModDependencyItem, ModGalleryItem, ModInstallPlan,
     ModProjectDetails, ModSearchPayload, ModSearchResponse, ModSearchResult, ModVersionInfo,
     PrepareModInstallPayload,
@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -120,6 +120,61 @@ pub fn sanitize_file_part(value: &str) -> String {
         }
     }
     trimmed.chars().take(100).collect()
+}
+
+pub fn content_file_error(name: &str, err: &std::io::Error) -> String {
+    tr_string(
+        format!("Could not change {name}: close the game if it is running and try again ({err})"),
+        format!("Не удалось изменить {name}: закройте игру, если она запущена, и попробуйте снова ({err})"),
+    )
+}
+
+pub fn replace_content_file(
+    dir: &Path,
+    downloaded_name: &str,
+    final_name: &str,
+    prev_base: Option<&str>,
+    bytes: &[u8],
+) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let token = Uuid::new_v4();
+    let tmp = dir.join(format!("{downloaded_name}.{token}.download"));
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let rollback = |moved: &[(PathBuf, PathBuf)]| {
+        for (source, backup) in moved {
+            let _ = fs::rename(backup, source);
+        }
+        let _ = fs::remove_file(&tmp);
+    };
+    if let Some(base) = prev_base.filter(|base| !base.eq_ignore_ascii_case(final_name)) {
+        for old in [base.to_string(), format!("{base}.disabled")] {
+            if old.eq_ignore_ascii_case(final_name) {
+                continue;
+            }
+            let source = dir.join(&old);
+            if !source.is_file() {
+                continue;
+            }
+            let backup = dir.join(format!("{old}.{token}.old"));
+            if let Err(e) = fs::rename(&source, &backup) {
+                rollback(&moved);
+                return Err(content_file_error(&old, &e));
+            }
+            moved.push((source, backup));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, dir.join(final_name)) {
+        rollback(&moved);
+        return Err(content_file_error(final_name, &e));
+    }
+    for (_, backup) in &moved {
+        let _ = fs::remove_file(backup);
+    }
+    Ok(())
 }
 
 pub fn target_directories(instance: &LauncherInstance, project_type: &str) -> Vec<PathBuf> {
@@ -645,23 +700,7 @@ impl ModService {
         };
 
         for dir in &destinations {
-            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            let tmp = dir.join(format!("{downloaded_name}.{}.download", Uuid::new_v4()));
-            fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-            let target = dir.join(&final_name);
-            if let Err(e) = fs::rename(&tmp, &target) {
-                let _ = fs::remove_file(&tmp);
-                return Err(e.to_string());
-            }
-            if let Some(ref pb) = prev_base {
-                if !pb.eq_ignore_ascii_case(&final_name) {
-                    let _ = fs::remove_file(dir.join(pb));
-                    let dis = format!("{pb}.disabled");
-                    if !dis.eq_ignore_ascii_case(&final_name) {
-                        let _ = fs::remove_file(dir.join(dis));
-                    }
-                }
-            }
+            replace_content_file(dir, &downloaded_name, &final_name, prev_base.as_deref(), &bytes)?;
         }
 
         let prev_id = prev.map(|p| p.id.clone());
@@ -1144,7 +1183,7 @@ impl ModService {
         }
     }
 
-    pub async fn check_updates(&self, instance_id: &str) -> Result<Vec<ContentUpdateInfo>, String> {
+    pub async fn check_updates(&self, instance_id: &str) -> Result<ContentUpdateReport, String> {
         let data = self.store.get_data().await;
         let instance = data
             .instances
@@ -1225,7 +1264,10 @@ impl ModService {
         .map_err(|e| e.to_string())?;
 
         if tracked.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ContentUpdateReport {
+                items: Vec::new(),
+                incomplete: false,
+            });
         }
 
         let mut sig_parts: Vec<String> = tracked
@@ -1241,7 +1283,10 @@ impl ModService {
         );
         if let Some((at, sig, res)) = self.update_cache.lock().await.get(instance_id) {
             if sig == &signature && at.elapsed() < Duration::from_secs(300) {
-                return Ok(res.clone());
+                return Ok(ContentUpdateReport {
+                    items: res.clone(),
+                    incomplete: false,
+                });
             }
         }
 
@@ -1418,10 +1463,13 @@ impl ModService {
         }
 
         if !cf_items.is_empty() {
-            let cf_updates = self
+            let (cf_updates, cf_ok) = self
                 .curseforge
                 .check_updates_for_items(&instance, &cf_items)
                 .await;
+            if !cf_ok {
+                any_err = true;
+            }
             for (k, cf_info) in cf_updates {
                 match by_key.get_mut(&k) {
                     Some(existing) if existing.latest.is_none() && cf_info.latest.is_some() => {
@@ -1442,6 +1490,9 @@ impl ModService {
                 .await
                 .insert(instance_id.to_string(), (Instant::now(), signature, result.clone()));
         }
-        Ok(result)
+        Ok(ContentUpdateReport {
+            items: result,
+            incomplete: any_err,
+        })
     }
 }

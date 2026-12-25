@@ -1,7 +1,7 @@
 use crate::i18n::{tr, tr_string};
 use crate::paths::get_launcher_root;
 use crate::services::hashes::{cf_fingerprint_cached, parallel_map, write_content_manifest};
-use crate::services::mods::{sanitize_file_part, target_directories};
+use crate::services::mods::{replace_content_file, sanitize_file_part, target_directories};
 use crate::store::JsonStore;
 use crate::types::{
     ContentIncompatibility, ContentUpdateInfo, DownloadModpackPayload, InstallModPayload,
@@ -1263,11 +1263,12 @@ impl CurseForgeService {
             .map(|b| b.data)
     }
 
-    pub async fn get_mods_by_ids(&self, mod_ids: &[u64]) -> HashMap<u64, CfMod> {
+    pub async fn get_mods_by_ids(&self, mod_ids: &[u64]) -> (HashMap<u64, CfMod>, bool) {
         let mut out = HashMap::new();
         if !curseforge_available() || mod_ids.is_empty() {
-            return out;
+            return (out, true);
         }
+        let mut complete = true;
         let unique: Vec<u64> = mod_ids
             .iter()
             .copied()
@@ -1287,20 +1288,23 @@ impl CurseForgeService {
             })
             .collect();
         for res in join_all(futs).await {
-            if let Some(body) = res {
-                for m in body.data {
-                    out.insert(m.id, m);
-                }
+            let Some(body) = res else {
+                complete = false;
+                continue;
+            };
+            for m in body.data {
+                out.insert(m.id, m);
             }
         }
-        out
+        (out, complete)
     }
 
-    pub async fn get_files_by_ids(&self, file_ids: &[u64]) -> HashMap<u64, CfFile> {
+    pub async fn get_files_by_ids(&self, file_ids: &[u64]) -> (HashMap<u64, CfFile>, bool) {
         let mut out = HashMap::new();
         if !curseforge_available() || file_ids.is_empty() {
-            return out;
+            return (out, true);
         }
+        let mut complete = true;
         let unique: Vec<u64> = file_ids
             .iter()
             .copied()
@@ -1325,20 +1329,23 @@ impl CurseForgeService {
             })
             .collect();
         for res in join_all(futs).await {
-            if let Some(body) = res {
-                for f in body.data {
-                    out.insert(f.id, f);
-                }
+            let Some(body) = res else {
+                complete = false;
+                continue;
+            };
+            for f in body.data {
+                out.insert(f.id, f);
             }
         }
-        out
+        (out, complete)
     }
 
-    pub async fn match_fingerprints(&self, fps: &[u32]) -> HashMap<u32, CfFingerprintMatch> {
+    pub async fn match_fingerprints(&self, fps: &[u32]) -> (HashMap<u32, CfFingerprintMatch>, bool) {
         let mut out = HashMap::new();
         if !curseforge_available() || fps.is_empty() {
-            return out;
+            return (out, true);
         }
+        let mut complete = true;
         let unique: Vec<u32> = fps
             .iter()
             .copied()
@@ -1364,17 +1371,19 @@ impl CurseForgeService {
             })
             .collect();
         for res in join_all(futs).await {
-            if let Some(body) = res {
-                if let Some(inner) = body.data {
-                    for m in inner.exact_matches {
-                        if let Some(fp) = m.file.file_fingerprint {
-                            out.insert(fp, m);
-                        }
+            let Some(body) = res else {
+                complete = false;
+                continue;
+            };
+            if let Some(inner) = body.data {
+                for m in inner.exact_matches {
+                    if let Some(fp) = m.file.file_fingerprint {
+                        out.insert(fp, m);
                     }
                 }
             }
         }
-        out
+        (out, complete)
     }
 
     async fn modrinth_urls_by_sha1(&self, hashes: &[String]) -> HashMap<String, String> {
@@ -1642,7 +1651,7 @@ impl CurseForgeService {
 
         let eff_loaders = target_loaders_for("mod", &instance.loader);
         let all_ids: Vec<u64> = dep_map.keys().copied().collect();
-        let (mods_by_id, dep_files) = tokio::join!(
+        let ((mods_by_id, _), dep_files) = tokio::join!(
             self.get_mods_by_ids(&all_ids),
             join_all(all_ids.iter().map(|mod_id| {
                 let id_str = mod_id.to_string();
@@ -1840,23 +1849,7 @@ impl CurseForgeService {
         };
 
         for dir in &destinations {
-            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            let tmp = dir.join(format!("{downloaded_name}.{}.download", Uuid::new_v4()));
-            fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-            let target = dir.join(&final_name);
-            if let Err(e) = fs::rename(&tmp, &target) {
-                let _ = fs::remove_file(&tmp);
-                return Err(e.to_string());
-            }
-            if let Some(ref pb) = prev_base {
-                if !pb.eq_ignore_ascii_case(&final_name) {
-                    let _ = fs::remove_file(dir.join(pb));
-                    let dis = format!("{pb}.disabled");
-                    if !dis.eq_ignore_ascii_case(&final_name) {
-                        let _ = fs::remove_file(dir.join(dis));
-                    }
-                }
-            }
+            replace_content_file(dir, &downloaded_name, &final_name, prev_base.as_deref(), &bytes)?;
         }
 
         let prev_id = prev.map(|p| p.id.clone());
@@ -2021,7 +2014,7 @@ impl CurseForgeService {
             cf_files.extend(body.data);
         }
         let mod_ids: Vec<u64> = entries.iter().filter_map(|e| e.project_id).collect();
-        let mods = self.get_mods_by_ids(&mod_ids).await;
+        let (mods, _) = self.get_mods_by_ids(&mod_ids).await;
         let by_id: HashMap<u64, CfFile> = cf_files.into_iter().map(|f| (f.id, f)).collect();
         let blocked_sha1s: Vec<String> = entries
             .iter()
@@ -2076,10 +2069,10 @@ impl CurseForgeService {
         &self,
         instance: &LauncherInstance,
         items: &[CfTrackedItem],
-    ) -> HashMap<String, ContentUpdateInfo> {
+    ) -> (HashMap<String, ContentUpdateInfo>, bool) {
         let mut out = HashMap::new();
         if !curseforge_available() || items.is_empty() {
-            return out;
+            return (out, true);
         }
 
         let fp_tasks: Vec<(String, PathBuf)> = items
@@ -2106,7 +2099,7 @@ impl CurseForgeService {
         .unwrap_or_default();
 
         let fps: Vec<u32> = fp_by_key.values().copied().collect();
-        let matches = self.match_fingerprints(&fps).await;
+        let (matches, matches_ok) = self.match_fingerprints(&fps).await;
 
         let mut resolved_ids: Vec<Option<u64>> = Vec::with_capacity(items.len());
         let mut unique_mod_ids: Vec<u64> = Vec::new();
@@ -2127,10 +2120,10 @@ impl CurseForgeService {
         }
 
         if unique_mod_ids.is_empty() {
-            return out;
+            return (out, matches_ok);
         }
 
-        let cf_mods = self.get_mods_by_ids(&unique_mod_ids).await;
+        let (cf_mods, mods_ok) = self.get_mods_by_ids(&unique_mod_ids).await;
 
         let mut needed_file_ids: Vec<u64> = Vec::new();
         let mut fallback_mod_ids: HashSet<u64> = HashSet::new();
@@ -2178,7 +2171,7 @@ impl CurseForgeService {
         }
 
         let fallback_vec: Vec<u64> = fallback_mod_ids.into_iter().collect();
-        let (batch_files, fallback_pairs) = tokio::join!(
+        let ((batch_files, files_ok), fallback_pairs) = tokio::join!(
             self.get_files_by_ids(&needed_file_ids),
             async {
                 let gv = instance.game_version.clone();
@@ -2453,6 +2446,6 @@ impl CurseForgeService {
             );
         }
 
-        out
+        (out, matches_ok && mods_ok && files_ok)
     }
 }

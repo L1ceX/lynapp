@@ -4,6 +4,7 @@ import type { ExternalImportProgress } from "@shared/types";
 import { EXTERNAL_LAUNCHERS, type ImportModalState, LOADER_NAMES } from "../../constants";
 import { getLauncherApi } from "../../lib/api";
 import { cleanIpcError, formatRelative, ruPlural } from "../../lib/format";
+import { translateBe } from "../../lib/i18nBe";
 import type { CoreState } from "./useCore";
 
 export function useExternalImport(deps: Pick<CoreState, "busy" | "lang" | "refresh" | "setBusy" | "setSelectedId" | "setStatus" | "t" | "update">) {
@@ -96,7 +97,8 @@ export function useExternalImport(deps: Pick<CoreState, "busy" | "lang" | "refre
     const doneCount = Object.values(progress).filter((item) => item.phase === "done" || item.phase === "failed").length;
     const runPct = selectedKeys.length ? Math.round((doneCount / selectedKeys.length) * 100) : 0;
     const phaseLabel = (phase: ExternalImportProgress["phase"]): string => phase === "create" ? t("Creating", "Создание") : phase === "copy" ? t("Copying files", "Копирование файлов") : phase === "detect" ? t("Detecting mods", "Поиск модов") : phase === "done" ? t("Done", "Готово") : t("Failed", "Ошибка");
-    const countLabel = (n: number, en: string, one: string, few: string, many: string): string => lang === "ru" ? `${n} ${ruPlural(n, one, few, many)}` : `${n} ${en}${n === 1 ? "" : "s"}`;
+    const countLabel = (n: number, en: string, one: string, few: string, many: string): string =>
+      lang === "be" ? `${n} ${translateBe(ruPlural(n, one, few, many))}` : lang === "ru" ? `${n} ${ruPlural(n, one, few, many)}` : `${n} ${en}${n === 1 ? "" : "s"}`;
     return <div className="modal-backdrop" onClick={closeImportModal}><div className="modal-card import-modal" role="dialog" aria-label={t("Import from other launchers", "Импорт из других лаунчеров")} onClick={(event) => event.stopPropagation()}>
       <div className="export-head"><Boxes size={20} /><div><h3>{t("Import from other launchers", "Импорт из других лаунчеров")}</h3><span className="muted">{launchers === null ? t("Looking for installed launchers...", "Поиск установленных лаунчеров...") : launchers.length ? t(`Found ${launchers.length} launcher(s), ${totalInstances} instance(s)`, `Найдено лаунчеров: ${launchers.length}, инстанций: ${totalInstances}`) : t("No supported launchers found", "Поддерживаемые лаунчеры не найдены")}</span></div><button type="button" className="titlebar-button" onClick={closeImportModal} disabled={running} aria-label={t("Close", "Закрыть")}><X size={15} /></button></div>
       {launchers === null ? <div className="import-empty"><RefreshCw size={22} className="spin" /><span>{t("Scanning launcher folders...", "Проверяем папки лаунчеров...")}</span></div> : !launchers.length ? <div className="import-empty"><Boxes size={26} /><strong>{t("Nothing to import yet", "Пока нечего импортировать")}</strong><span className="muted">{t("Supported: Modrinth App, Prism Launcher, PolyMC, MultiMC, CurseForge, official launcher, TLauncher and Legacy Launcher. If yours is in an unusual place, point to its folder.", "Поддерживаются: Modrinth App, Prism Launcher, PolyMC, MultiMC, CurseForge, официальный лаунчер, TLauncher и Legacy Launcher. Если лаунчер лежит в необычном месте, укажите его папку.")}</span><button type="button" onClick={() => void pickImportFolder()} disabled={importModal.picking}><FolderOpen size={15} /> {t("Choose folder", "Указать папку")}</button></div> : <>

@@ -1,5 +1,9 @@
-export function formatDownloads(value: number | undefined, lang: "en" | "ru"): string {
-  return new Intl.NumberFormat(lang === "ru" ? "ru-RU" : "en-US", { notation: "compact" }).format(value ?? 0);
+import type { AppLanguage } from "@shared/types";
+import { translateBe } from "./i18nBe";
+
+export function formatDownloads(value: number | undefined, lang: AppLanguage): string {
+  const locale = lang === "ru" ? "ru-RU" : lang === "be" ? "be-BY" : "en-US";
+  return new Intl.NumberFormat(locale, { notation: "compact" }).format(value ?? 0);
 }
 
 export function formatBytes(bytes: number): string {
@@ -39,15 +43,18 @@ export function ruPlural(n: number, one: string, few: string, many: string): str
   return many;
 }
 
-export function formatRelative(iso: string | undefined, lang: "en" | "ru"): string {
+export function formatRelative(iso: string | undefined, lang: AppLanguage): string {
   if (!iso) return "";
   const diffMs = Date.now() - new Date(iso).getTime();
   if (Number.isNaN(diffMs) || diffMs < -300000) return "";
-  if (diffMs < 0) return lang === "ru" ? "только что" : "just now";
-  const ago = (n: number, en: string, one: string, few: string, many: string): string =>
-    lang === "ru" ? `${n} ${ruPlural(n, one, few, many)} назад` : `${n} ${en}${n === 1 ? "" : "s"} ago`;
+  if (diffMs < 0) return lang === "be" ? "толькі што" : lang === "ru" ? "только что" : "just now";
+  const ago = (n: number, en: string, one: string, few: string, many: string): string => {
+    if (lang === "be") return `${n} ${translateBe(ruPlural(n, one, few, many))} таму`;
+    if (lang === "ru") return `${n} ${ruPlural(n, one, few, many)} назад`;
+    return `${n} ${en}${n === 1 ? "" : "s"} ago`;
+  };
   const minutes = Math.floor(diffMs / 60000);
-  if (minutes < 1) return lang === "ru" ? "только что" : "just now";
+  if (minutes < 1) return lang === "be" ? "толькі што" : lang === "ru" ? "только что" : "just now";
   if (minutes < 60) return ago(minutes, "minute", "минуту", "минуты", "минут");
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return ago(hours, "hour", "час", "часа", "часов");

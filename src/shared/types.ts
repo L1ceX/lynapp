@@ -57,6 +57,8 @@ export const EFFECTS_DEFAULTS: EffectsSettings = {
 
 export type AfterLaunchAction = "keep" | "hide" | "close";
 
+export type AppLanguage = "en" | "ru" | "be";
+
 export type GameVersionType = "release" | "snapshot" | "beta" | "alpha";
 
 export interface GameVersionInfo {
@@ -115,7 +117,7 @@ export interface LauncherSettings {
   navLayout?: NavLayout;
   pageLayouts?: PageLayouts;
   microsoftClientId: string;
-  language: "en" | "ru";
+  language: AppLanguage;
   theme: Record<string, string>;
   glowEnabled: boolean;
   glowSize: number;
@@ -346,6 +348,11 @@ export interface ModInstallPlan {
   hasCompatibleVersion: boolean;
   versions: ModVersionInfo[];
   dependencies: ModDependencyItem[];
+}
+
+export interface ContentUpdateReport {
+  items: ContentUpdateInfo[];
+  incomplete: boolean;
 }
 
 export interface ContentUpdateInfo {

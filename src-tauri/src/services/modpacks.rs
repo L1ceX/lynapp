@@ -544,6 +544,7 @@ impl ModpackService {
         file_path: &str,
         instance_id: &str,
     ) -> Result<MrpackTargetResult, String> {
+        self.assert_not_importing(instance_id).await?;
         let (tmp, index, overrides, skipped, cf_meta) = self.unpack_index(file_path).await?;
         let res = async {
             let data = self.store.get_data().await;
@@ -610,6 +611,24 @@ impl ModpackService {
         res
     }
 
+    pub async fn assert_not_importing(&self, instance_id: &str) -> Result<(), String> {
+        let downloading = self.active_cancels.lock().await.contains_key(instance_id);
+        let waiting = self
+            .pending
+            .lock()
+            .await
+            .get(instance_id)
+            .is_some_and(|job| job.created);
+        if downloading || waiting {
+            return Err(tr(
+                "A modpack is still being installed into this instance. Wait until it finishes.",
+                "В эту инстанцию ещё устанавливается сборка. Дождитесь завершения.",
+            )
+            .to_string());
+        }
+        Ok(())
+    }
+
     pub async fn cancel_import(&self, instance_id: &str) {
         if let Some(tok) = self.active_cancels.lock().await.get(instance_id) {
             tok.cancel();
@@ -627,7 +646,13 @@ impl ModpackService {
         app: &AppHandle,
         instance_id: &str,
     ) -> Result<LauncherInstance, String> {
+        let cancel = CancellationToken::new();
+        self.active_cancels
+            .lock()
+            .await
+            .insert(instance_id.to_string(), cancel.clone());
         let Some(job) = self.pending.lock().await.remove(instance_id) else {
+            self.active_cancels.lock().await.remove(instance_id);
             return Err(tr(
                 "Import session expired, start the import again",
                 "Сеанс импорта истёк, начните импорт заново",
@@ -636,6 +661,7 @@ impl ModpackService {
         };
         let data = self.store.get_data().await;
         let Some(instance) = data.instances.iter().find(|i| i.id == instance_id).cloned() else {
+            self.active_cancels.lock().await.remove(instance_id);
             let _ = fs::remove_dir_all(&job.tmp);
             return Err(tr(
                 "The instance was deleted before the import finished",
@@ -643,12 +669,6 @@ impl ModpackService {
             )
             .to_string());
         };
-
-        let cancel = CancellationToken::new();
-        self.active_cancels
-            .lock()
-            .await
-            .insert(instance_id.to_string(), cancel.clone());
 
         let limit = (data.settings.concurrent_downloads as usize).clamp(1, 16);
         let stage_dir = job.tmp.join("stage");

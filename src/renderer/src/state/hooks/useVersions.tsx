@@ -6,8 +6,8 @@ import { cleanIpcError } from "../../lib/format";
 import type { CoreState } from "./useCore";
 import type { InstancesState } from "./useInstances";
 
-export function useVersions(deps: Pick<CoreState & InstancesState, "bootstrap" | "instanceTab" | "say" | "selected" | "setBootstrap" | "setSelectedId" | "setSettingsDraft" | "setStatus" | "t" | "updateSelected">) {
-  const { bootstrap, instanceTab, say, selected, setBootstrap, setSelectedId, setSettingsDraft, setStatus, t, updateSelected } = deps;
+export function useVersions(deps: Pick<CoreState & InstancesState, "bootstrap" | "instanceTab" | "say" | "selected" | "setBootstrap" | "setSelectedId" | "syncSettingsDraft" | "setStatus" | "t" | "updateSelected">) {
+  const { bootstrap, instanceTab, say, selected, setBootstrap, setSelectedId, syncSettingsDraft, setStatus, t, updateSelected } = deps;
   const [createForm, setCreateForm] = useState(defaultCreateForm);
 
   const [creating, setCreating] = useState(false);
@@ -114,7 +114,7 @@ export function useVersions(deps: Pick<CoreState & InstancesState, "bootstrap" |
     try {
       const settings = await getLauncherApi().updateSettings({ versionTypes: next });
       setBootstrap((current) => current ? { ...current, settings } : current);
-      setSettingsDraft(settings);
+      syncSettingsDraft(settings);
     } catch (error) {
       setStatus(cleanIpcError(error, t("Failed to save", "Не удалось сохранить")));
     }

@@ -28,7 +28,7 @@ import type {
   BootstrapState,
   CapeInfo,
   ContentImportResult,
-  ContentUpdateInfo,
+  ContentUpdateReport,
   CustomFontInfo,
   ExternalImportProgress,
   ExternalImportResult,
@@ -130,7 +130,7 @@ const tauriApi: LauncherApi = {
     invoke<ModVersionInfo[]>("list_mod_versions", { instanceId, projectId, projectType, provider: provider ?? null }),
   getModDetails: (projectId: string, projectType: ModrinthProjectType, provider: ModProvider) =>
     invoke<ModProjectDetails>("get_mod_details", { projectId, projectType, provider }),
-  checkContentUpdates: (instanceId: string) => invoke<ContentUpdateInfo[]>("check_content_updates", { instanceId }),
+  checkContentUpdates: (instanceId: string) => invoke<ContentUpdateReport>("check_content_updates", { instanceId }),
   listWorlds: (instanceId: string) => invoke<WorldInfo[]>("list_worlds", { instanceId }),
   backupWorld: (instanceId: string, folderName: string) => invoke<WorldInfo[]>("backup_world", { instanceId, folderName }),
   restoreWorldBackup: (instanceId: string, folderName: string, backupId: string) => invoke<WorldInfo[]>("restore_world_backup", { instanceId, folderName, backupId }),

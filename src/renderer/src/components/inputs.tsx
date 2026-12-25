@@ -27,6 +27,21 @@ export function MemorySlider({ value, max = 32768, totalMb, totalOfLabel = "of",
   );
 }
 
+export function CommitTextarea({ value, onCommit, placeholder, rows = 2 }: { value: string; onCommit: (value: string) => void; placeholder?: string; rows?: number }) {
+  const [local, setLocal] = useState(value);
+  const latest = useRef({ local, value, onCommit });
+  latest.current = { local, value, onCommit };
+  useEffect(() => {
+    setLocal(value);
+  }, [value]);
+  const commit = (): void => {
+    const current = latest.current;
+    if (current.local !== current.value) current.onCommit(current.local);
+  };
+  useEffect(() => commit, []);
+  return <textarea value={local} rows={rows} spellCheck={false} placeholder={placeholder} onChange={(event) => setLocal(event.target.value)} onBlur={commit} onKeyDown={(event) => { if (event.key === "Escape") setLocal(value); }} />;
+}
+
 export function CommitInput({ value, onCommit, placeholder }: { value: string; onCommit: (value: string) => void; placeholder?: string }) {
   const [local, setLocal] = useState(value);
   useEffect(() => {

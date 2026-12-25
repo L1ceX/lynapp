@@ -44,7 +44,7 @@ export function InstanceSidebar() {
           const pct = progress && progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0;
           return (
             <div key={instance.id} ref={isSelected ? activeRef : undefined} className={["instance-row-wrap", isSelected ? "active" : "", running ? "running" : ""].filter(Boolean).join(" ")}>
-              <button type="button" className={isSelected ? "instance-button active" : "instance-button"} onClick={() => setSelectedId(instance.id)} disabled={busy || !!progress}>
+              <button type="button" className={isSelected ? "instance-button active" : "instance-button"} onClick={() => setSelectedId(instance.id)} disabled={busy}>
                 {progress ? <span className="instance-progress"><span style={{ width: `${pct}%` }} /></span> : null}
                 <span className="instance-icon-wrap"><Box size={18} />{running ? <span className="instance-live-dot" /> : null}</span>
                 <span className="instance-meta"><strong>{instance.name}</strong><small>{progress ? t(`Importing... ${pct}%`, `Импорт... ${pct}%`) : launching ? t("Launching...", "Запуск...") : `${instance.gameVersion} / ${instance.loader}`}</small></span>
