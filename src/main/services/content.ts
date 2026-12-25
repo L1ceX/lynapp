@@ -951,6 +951,7 @@ export class ContentService {
     }
 
     let versions: Record<string, { id?: string; project_id?: string }> = {};
+    let lookupFailed = false;
     try {
       const response = await fetch("https://api.modrinth.com/v2/version_files", {
         method: "POST",
@@ -960,8 +961,11 @@ export class ContentService {
       });
       if (response.ok) {
         versions = (await response.json()) as Record<string, { id?: string; project_id?: string }>;
+      } else {
+        lookupFailed = true;
       }
     } catch {
+      lookupFailed = true;
     }
 
     const projectIds = [...new Set(Object.values(versions).map((version) => version.project_id).filter((id): id is string => Boolean(id)))];
@@ -1023,7 +1027,9 @@ export class ContentService {
         const fp = await cfFingerprintCached(file.fullPath).catch(() => 0);
         if (fp > 0) fpByFile.set(file, fp);
       }
-      const cfMatches = await this.curseforge.matchFingerprints([...fpByFile.values()]);
+      const cfMatches = await this.curseforge.matchFingerprints([...fpByFile.values()], () => {
+        lookupFailed = true;
+      });
       const cfModIds = [...new Set([...cfMatches.values()].map((m) => m.id))];
       const cfMods = await this.curseforge.getModsByIds(cfModIds);
 
@@ -1043,12 +1049,12 @@ export class ContentService {
             iconUrl: mod?.logo?.thumbnailUrl || mod?.logo?.url || undefined
           });
         } else {
-          cache[file.cacheKey] = { sha1: file.sha1 as string, projectId: null, checkedAt: now, cfChecked: true };
+          cache[file.cacheKey] = { sha1: file.sha1 as string, projectId: null, checkedAt: lookupFailed ? 0 : now, cfChecked: true };
         }
       }
     } else {
       for (const file of unmatchedForCf) {
-        cache[file.cacheKey] = { sha1: file.sha1 as string, projectId: null, checkedAt: now, cfChecked: false };
+        cache[file.cacheKey] = { sha1: file.sha1 as string, projectId: null, checkedAt: lookupFailed ? 0 : now, cfChecked: false };
       }
     }
 

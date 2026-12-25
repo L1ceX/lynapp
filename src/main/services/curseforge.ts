@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { InstallModPayload, ModSearchPayload, PrepareModInstallPayload } from "@shared/ipc";
 import type { ContentIncompatibility, ContentUpdateInfo, LauncherInstance, ModDependencyItem, ModInstallPlan, ModLoader, ModProjectDetails, ModrinthProjectType, ModSearchResponse, ModSearchResult, ModSortIndex, ModVersionInfo } from "@shared/types";
+import { replaceContentFile } from "./contentFiles";
 import { writeContentManifest } from "./manifest";
 import { JsonStore } from "../store";
 import { getLauncherRoot } from "../paths";
@@ -767,7 +768,7 @@ export class CurseForgeService {
     }
   }
 
-  async getModsByIds(modIds: number[]): Promise<Map<number, CfMod>> {
+  async getModsByIds(modIds: number[], onApiError?: () => void): Promise<Map<number, CfMod>> {
     const out = new Map<number, CfMod>();
     if (!curseForgeAvailable || !modIds.length) return out;
     const unique = [...new Set(modIds)];
@@ -779,6 +780,7 @@ export class CurseForgeService {
         });
         for (const mod of body.data ?? []) out.set(mod.id, mod);
       } catch {
+        onApiError?.();
       }
     }
     return out;
@@ -880,7 +882,7 @@ export class CurseForgeService {
 
     if (!tasks.length) return out;
 
-    const cfMods = await this.getModsByIds(tasks.map((t) => Number(t.modId)));
+    const cfMods = await this.getModsByIds(tasks.map((t) => Number(t.modId)), onApiError);
 
     const neededFileIds: number[] = [];
     const fallbackModIds = new Set<string>();
@@ -1136,27 +1138,7 @@ export class CurseForgeService {
     const fileName = keepDisabled ? `${downloadedName}.disabled` : downloadedName;
     const { buffer } = await readUrlBytes(downloadUrl, { "User-Agent": USER_AGENT }, undefined, (received, total) => onBytes?.(received, total), 15 * 60 * 1000);
     for (const destination of destinations) {
-      const tmpPath = path.join(destination, `${downloadedName}.${randomUUID()}.download`);
-      const targetPath = path.join(destination, fileName);
-      try {
-        await writeFile(tmpPath, buffer);
-        await rename(tmpPath, targetPath);
-      } catch (error) {
-        await rm(tmpPath, { force: true }).catch(() => undefined);
-        throw error;
-      }
-      if (previousBase && previousBase.toLowerCase() !== fileName.toLowerCase()) {
-        await rm(path.join(destination, previousBase), { force: true }).catch(() => undefined);
-        if (`${previousBase}.disabled`.toLowerCase() !== fileName.toLowerCase()) {
-          await rm(path.join(destination, `${previousBase}.disabled`), { force: true }).catch(() => undefined);
-        }
-      }
-      if (downloadedName.toLowerCase() !== fileName.toLowerCase()) {
-        await rm(path.join(destination, downloadedName), { force: true }).catch(() => undefined);
-      }
-      if (`${downloadedName}.disabled`.toLowerCase() !== fileName.toLowerCase()) {
-        await rm(path.join(destination, `${downloadedName}.disabled`), { force: true }).catch(() => undefined);
-      }
+      await replaceContentFile(destination, downloadedName, fileName, previousBase, (tmpPath) => writeFile(tmpPath, buffer));
     }
 
     const updated = await this.store.update((current) => {

@@ -337,6 +337,7 @@ export class ModpackService {
   }
 
   async beginImportToInstance(filePath: string, instanceId: string): Promise<{ totalFiles: number; packName: string; packGameVersion: string; packLoader: string; skipped: string[] }> {
+    this.assertNotImporting(instanceId);
     const unpacked = await this.unpackIndex(filePath);
     const { tmp, index } = unpacked;
     try {
@@ -361,6 +362,12 @@ export class ModpackService {
     } catch (error) {
       await rm(tmp, { recursive: true, force: true });
       throw error;
+    }
+  }
+
+  assertNotImporting(instanceId: string): void {
+    if (this.activeImports.has(instanceId) || this.pending.get(instanceId)?.created) {
+      throw new Error(tr("A modpack is still being installed into this instance. Wait until it finishes.", "В эту инстанцию ещё устанавливается сборка. Дождитесь завершения."));
     }
   }
 
@@ -622,11 +629,14 @@ export class ModpackService {
     if (!job) {
       throw new Error(tr("Import session expired, start the import again", "Сеанс импорта истёк, начните импорт заново"));
     }
+    const controller = new AbortController();
+    this.activeImports.set(instanceId, controller);
     this.pending.delete(instanceId);
 
     const data = await this.store.getData();
     const instance = data.instances.find((item) => item.id === instanceId);
     if (!instance) {
+      this.activeImports.delete(instanceId);
       await rm(job.tmp, { recursive: true, force: true });
       throw new Error(tr("The instance was deleted before the import finished", "Инстанция была удалена до завершения импорта"));
     }
@@ -641,9 +651,6 @@ export class ModpackService {
         sender.send(IPC.transferProgress, update);
       }
     });
-
-    const controller = new AbortController();
-    this.activeImports.set(instanceId, controller);
 
     try {
       const settings = (await this.store.getData()).settings;

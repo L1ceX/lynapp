@@ -149,8 +149,15 @@ async function readNewestCrash(instanceDir: string, logMtimeMs = 0): Promise<{ f
   }
 }
 
-function redactLaunchArgs(args: string[]): string[] {  const secretKeys = new Set(["--accessToken", "--clientId", "--xuid", "--uuid", "--session"]);
-  return args.map((arg, index) => (secretKeys.has(args[index - 1]) ? "<redacted>" : arg));
+function redactSessionTokens(text: string): string {
+  return text.replace(/token:[A-Za-z0-9._-]{16,}(?::[0-9A-Fa-f-]{32,36})?/g, "token:<redacted>");
+}
+
+function redactLaunchArgs(args: string[]): string[] {
+  const secretKeys = new Set(["--accessToken", "--clientId", "--xuid", "--uuid", "--session"]);
+  const accessToken = args[args.indexOf("--accessToken") + 1] ?? "";
+  const token = args.includes("--accessToken") && accessToken.length >= 16 ? accessToken : null;
+  return args.map((arg, index) => (secretKeys.has(args[index - 1]) || arg.startsWith("token:") || (token && arg.includes(token)) ? "<redacted>" : arg));
 }
 
 async function writeInstanceManifest(instance: LauncherInstance): Promise<void> {
@@ -900,6 +907,6 @@ export class InstanceService {
     const planPath = path.join(instance.directory, ".launcher", "logs", "latest-launch-plan.log");
     const log = await readTail(logPath);
     const plan = await readTail(planPath);
-    return { log: log.text, plan: plan.text, hasLog: log.found, crash: await readNewestCrash(instance.directory, log.mtimeMs) };
+    return { log: redactSessionTokens(log.text), plan: redactSessionTokens(plan.text), hasLog: log.found, crash: await readNewestCrash(instance.directory, log.mtimeMs) };
   }
 }

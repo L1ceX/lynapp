@@ -105,8 +105,14 @@ export function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC.createInstance, (_event, payload: CreateInstancePayload) => instances.create(payload));  ipcMain.handle(IPC.updateInstance, (_event, payload: UpdateInstancePayload) => instances.updateInstance(payload));
-  ipcMain.handle(IPC.removeInstance, (_event, id: string) => instances.remove(id));
-  ipcMain.handle(IPC.duplicateInstance, (_event, id: string) => instances.duplicate(id));
+  ipcMain.handle(IPC.removeInstance, (_event, id: string) => {
+    modpacks.assertNotImporting(id);
+    return instances.remove(id);
+  });
+  ipcMain.handle(IPC.duplicateInstance, (_event, id: string) => {
+    modpacks.assertNotImporting(id);
+    return instances.duplicate(id);
+  });
   const stringList = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []);
   ipcMain.handle(IPC.scanExternalLaunchers, (_event, extraRoots?: string[]) => importer.scan(stringList(extraRoots)));
   ipcMain.handle(IPC.pickExternalFolder, async (event) => {
@@ -165,6 +171,7 @@ export function registerIpcHandlers(): void {
   };
 
   ipcMain.handle(IPC.launchInstance, async (event, id: string, quickPlay?: QuickPlayTarget) => {
+    modpacks.assertNotImporting(id);
     const sender = event.sender;
     const window = BrowserWindow.fromWebContents(sender);
     const emit = createThrottledEmitter((update) => {

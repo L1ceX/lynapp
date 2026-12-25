@@ -348,6 +348,11 @@ export interface ModInstallPlan {
   dependencies: ModDependencyItem[];
 }
 
+export interface ContentUpdateReport {
+  items: ContentUpdateInfo[];
+  incomplete: boolean;
+}
+
 export interface ContentUpdateInfo {
   projectId: string;
   projectType: ModrinthProjectType;

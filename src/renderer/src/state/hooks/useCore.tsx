@@ -33,7 +33,7 @@ export function useCore() {
     try {
       const settings = await getLauncherApi().updateSettings({ afterLaunch: next });
       setBootstrap((current) => current ? { ...current, settings } : current);
-      setSettingsDraft(settings);
+      syncSettingsDraft(settings);
     } catch (error) {
       setStatus(cleanIpcError(error, t("Failed to save", "Не удалось сохранить")));
     }
@@ -43,7 +43,7 @@ export function useCore() {
     try {
       const settings = await getLauncherApi().updateSettings({ [key]: value });
       setBootstrap((current) => current ? { ...current, settings } : current);
-      setSettingsDraft(settings);
+      syncSettingsDraft(settings);
     } catch (error) {
       setStatus(cleanIpcError(error, t("Failed to save", "Не удалось сохранить")));
     }
@@ -53,7 +53,7 @@ export function useCore() {
     try {
       const settings = await getLauncherApi().updateSettings({ language: next });
       setBootstrap((current) => current ? { ...current, settings } : current);
-      setSettingsDraft(settings);
+      syncSettingsDraft(settings);
     } catch (error) {
       setStatus(cleanIpcError(error, t("Failed to save language", "Не удалось сохранить язык")));
     }
@@ -200,6 +200,18 @@ export function useCore() {
 
   const [settingsDraft, setSettingsDraft] = useState<LauncherSettings | null>(null);
 
+  const syncSettingsDraft = useCallback((next: LauncherSettings): void => {
+    const saved = bootstrapRef.current?.settings;
+    setSettingsDraft((current) => {
+      if (!current || !saved) return next;
+      return {
+        ...next,
+        maxMemoryMb: current.maxMemoryMb !== saved.maxMemoryMb ? current.maxMemoryMb : next.maxMemoryMb,
+        extraJvmArgs: current.extraJvmArgs !== saved.extraJvmArgs ? current.extraJvmArgs : next.extraJvmArgs
+      };
+    });
+  }, []);
+
   const sectionRef = useRef(section);
 
   sectionRef.current = section;
@@ -208,7 +220,16 @@ export function useCore() {
 
   const [status, setStatus] = useState("Loading launcher state");
 
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusyState] = useState(false);
+
+  const busyCountRef = useRef(0);
+
+  const setBusy = useCallback((next: boolean): void => {
+    busyCountRef.current = Math.max(0, busyCountRef.current + (next ? 1 : -1));
+    setBusyState(busyCountRef.current > 0);
+  }, []);
+
+  const [mrpackProgress, setMrpackProgress] = useState<Record<string, { done: number; total: number }>>({});
 
   const [launchingIds, setLaunchingIds] = useState<string[]>([]);
 
@@ -219,13 +240,17 @@ export function useCore() {
       setStatus(t(`Cancel the launch of ${selected.name} first`, `Сначала отмените запуск ${selected.name}`));
       return false;
     }
+    if (selected && mrpackProgress[selected.id]) {
+      setStatus(t(`Wait until the modpack is installed into ${selected.name}`, `Дождитесь завершения установки сборки: ${selected.name}`));
+      return false;
+    }
     return true;
   }
 
   const refresh = useCallback(async (options?: { setReadyStatus?: boolean }) => {
     const next = await getLauncherApi().getBootstrap();
+    syncSettingsDraft(next.settings);
     setBootstrap(next);
-    setSettingsDraft(next.settings);
     setSelectedId((current) => {
       if (current && next.instances.some((item) => item.id === current)) {
         return current;
@@ -258,6 +283,8 @@ export function useCore() {
   );
 
   const isLaunching = launchingIds.length > 0 && selected !== null && launchingIds.includes(selected.id);
+
+  const isImporting = selected !== null && Boolean(mrpackProgress[selected.id]);
 
   const headerStatus = selected !== null ? instanceStatus[selected.id] ?? "" : "";
 
@@ -343,12 +370,15 @@ export function useCore() {
     selectedIdRef,
     settingsDraft,
     setSettingsDraft,
+    syncSettingsDraft,
     sectionRef,
     activeAccount,
     status,
     setStatus,
     busy,
     setBusy,
+    mrpackProgress,
+    setMrpackProgress,
     launchingIds,
     setLaunchingIds,
     instanceStatus,
@@ -357,6 +387,7 @@ export function useCore() {
     refresh,
     selected,
     isLaunching,
+    isImporting,
     headerStatus,
     say,
     totalMods,

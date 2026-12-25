@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { InstallModPayload, ModSearchPayload, PrepareModInstallPayload } from "@shared/ipc";
-import type { ContentIncompatibility, ContentUpdateInfo, LauncherInstance, ModDependencyItem, ModInstallPlan, ModLoader, ModProjectDetails, ModProvider, ModrinthProjectType, ModSearchResponse, ModVersionInfo } from "@shared/types";
+import type { ContentIncompatibility, ContentUpdateInfo, ContentUpdateReport, LauncherInstance, ModDependencyItem, ModInstallPlan, ModLoader, ModProjectDetails, ModProvider, ModrinthProjectType, ModSearchResponse, ModVersionInfo } from "@shared/types";
 import type { CfTrackedItem, CurseForgeService } from "./curseforge";
+import { replaceContentFile } from "./contentFiles";
 import { writeContentManifest } from "./manifest";
 import { JsonStore } from "../store";
 import { getLauncherRoot } from "../paths";
@@ -381,27 +382,7 @@ export class ModService {
     try {
       await downloadFile(file.url, tmpDownload, onBytes);
       for (const destination of destinations) {
-        const tmpPath = path.join(destination, `${downloadedName}.${randomUUID()}.download`);
-        const targetPath = path.join(destination, fileName);
-        try {
-          await copyFile(tmpDownload, tmpPath);
-          await rename(tmpPath, targetPath);
-        } catch (error) {
-          await rm(tmpPath, { force: true }).catch(() => undefined);
-          throw error;
-        }
-        if (previousBase && previousBase.toLowerCase() !== fileName.toLowerCase()) {
-          await rm(path.join(destination, previousBase), { force: true }).catch(() => undefined);
-          if (`${previousBase}.disabled`.toLowerCase() !== fileName.toLowerCase()) {
-            await rm(path.join(destination, `${previousBase}.disabled`), { force: true }).catch(() => undefined);
-          }
-        }
-        if (downloadedName.toLowerCase() !== fileName.toLowerCase()) {
-          await rm(path.join(destination, downloadedName), { force: true }).catch(() => undefined);
-        }
-        if (`${downloadedName}.disabled`.toLowerCase() !== fileName.toLowerCase()) {
-          await rm(path.join(destination, `${downloadedName}.disabled`), { force: true }).catch(() => undefined);
-        }
+        await replaceContentFile(destination, downloadedName, fileName, previousBase, (tmpPath) => copyFile(tmpDownload, tmpPath));
       }
     } finally {
       await rm(tmpDownload, { force: true }).catch(() => undefined);
@@ -759,7 +740,7 @@ export class ModService {
       .sort((a, b) => b.datePublished.localeCompare(a.datePublished));
   }
 
-  async checkUpdates(instanceId: string): Promise<ContentUpdateInfo[]> {
+  async checkUpdates(instanceId: string): Promise<ContentUpdateReport> {
     const data = await this.store.getData();
     const instance = data.instances.find((item) => item.id === instanceId);
     if (!instance) throw new Error(tr("Instance not found", "Инстанция не найдена"));
@@ -806,12 +787,12 @@ export class ModService {
         });
       }
     }
-    if (!tracked.length) return [];
+    if (!tracked.length) return { items: [], incomplete: false };
 
     const signature = `${instance.gameVersion}|${instance.loader}|${tracked.map((item) => `${item.provider}:${item.projectType}:${item.fileName}:${item.sha1}`).sort().join(",")}`;
     const cachedResult = this.updateCache.get(instanceId);
     if (cachedResult && cachedResult.signature === signature && Date.now() - cachedResult.at < 5 * 60 * 1000) {
-      return cachedResult.result;
+      return { items: cachedResult.result, incomplete: false };
     }
 
     const mrTracked = tracked.filter((item) => item.provider === "modrinth");
@@ -929,7 +910,7 @@ export class ModService {
     if (result.length && !anyApiFailure) {
       this.updateCache.set(instanceId, { at: Date.now(), signature, result });
     }
-    return result;
+    return { items: result, incomplete: anyApiFailure };
   }
 
   private async postVersionFiles(url: string, body: Record<string, unknown>): Promise<{ data: Record<string, ModrinthVersion>; ok: boolean }> {

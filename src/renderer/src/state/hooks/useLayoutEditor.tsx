@@ -10,8 +10,8 @@ import { cleanIpcError } from "../../lib/format";
 import { DEFAULT_HOME_LAYOUT, normalizeHomeLayout, sameLayout } from "../../pages/home/layout";
 import type { CoreState } from "./useCore";
 
-export function useLayoutEditor(deps: Pick<CoreState, "bootstrap" | "instanceTab" | "setBootstrap" | "setInstanceTab" | "setSettingsDraft" | "setStatus" | "t">) {
-  const { bootstrap, instanceTab, setBootstrap, setInstanceTab, setSettingsDraft, setStatus, t } = deps;
+export function useLayoutEditor(deps: Pick<CoreState, "bootstrap" | "instanceTab" | "setBootstrap" | "setInstanceTab" | "syncSettingsDraft" | "setStatus" | "t">) {
+  const { bootstrap, instanceTab, setBootstrap, setInstanceTab, syncSettingsDraft, setStatus, t } = deps;
   const savedHomeLayout = useMemo(() => normalizeHomeLayout(bootstrap?.settings.homeLayout), [bootstrap?.settings.homeLayout]);
   const savedNav = useMemo(() => normalizeNav(bootstrap?.settings.navLayout), [bootstrap?.settings.navLayout]);
   const savedPages = useMemo(() => Object.fromEntries(PAGE_BOARD_IDS.map((id) => [id, normalizePageBoard(id, bootstrap?.settings.pageLayouts?.[id])])) as Record<PageBoardId, HomeWidgetLayout[]>, [bootstrap?.settings.pageLayouts]);
@@ -59,7 +59,7 @@ export function useLayoutEditor(deps: Pick<CoreState, "bootstrap" | "instanceTab
       });
       withViewTransition(() => {
         setBootstrap((current) => (current ? { ...current, settings } : current));
-        setSettingsDraft(settings);
+        syncSettingsDraft(settings);
         leaveLayoutEditing();
       });
       setStatus(t("Layout restored to the standard one (Ctrl+Shift+R)", "Расположение сброшено к стандартному (Ctrl+Shift+R)"));
@@ -274,7 +274,7 @@ export function useLayoutEditor(deps: Pick<CoreState, "bootstrap" | "instanceTab
       }
       const settings = await getLauncherApi().updateSettings(patch);
       setBootstrap((current) => (current ? { ...current, settings } : current));
-      setSettingsDraft(settings);
+      syncSettingsDraft(settings);
       leaveLayoutEditing();
       setStatus(t("Layout saved", "Расположение сохранено"));
     } catch (error) {

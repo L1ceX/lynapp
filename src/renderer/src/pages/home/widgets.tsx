@@ -6,7 +6,7 @@ import { useApp } from "../../state/context";
 import type { HomeWidgetId } from "./layout";
 
 function ContinueWidget() {
-  const { busy, cancelSelected, isLaunching, isSelectedRunning, launchSelected, openSelectedFolder, selected, stopSelected, switchSection, t } = useApp();
+  const { busy, cancelSelected, isImporting, isLaunching, isSelectedRunning, launchSelected, openSelectedFolder, selected, stopSelected, switchSection, t } = useApp();
   return (
     <div className="widget-body widget-continue">
       <div className="widget-title"><Box size={18} /><span>{t("Continue playing", "Продолжить игру")}</span></div>
@@ -15,7 +15,7 @@ function ContinueWidget() {
         <span className="muted">{selected ? `${selected.gameVersion} / ${selected.loader}${selected.loaderVersion ? ` ${selected.loaderVersion}` : ""}` : t("Create an instance to start playing.", "Создайте инстанцию, чтобы начать играть")}</span>
       </div>
       <div className="button-row">
-        {isLaunching ? <button className="primary-button launch-button running" onClick={cancelSelected}><X size={16} /> {t("Cancel", "Отмена")}</button> : <button className={isSelectedRunning ? "primary-button launch-button running" : "primary-button launch-button"} disabled={!selected || busy} onClick={isSelectedRunning ? stopSelected : launchSelected}>{isSelectedRunning ? <><Square size={16} /> {t("Stop", "Остановить")}</> : <><Play size={17} /> {t("Launch", "Запустить")}</>}</button>}
+        {isLaunching ? <button className="primary-button launch-button running" onClick={cancelSelected}><X size={16} /> {t("Cancel", "Отмена")}</button> : <button className={isSelectedRunning ? "primary-button launch-button running" : "primary-button launch-button"} disabled={!selected || busy || isImporting} onClick={isSelectedRunning ? stopSelected : launchSelected}>{isSelectedRunning ? <><Square size={16} /> {t("Stop", "Остановить")}</> : <><Play size={17} /> {t("Launch", "Запустить")}</>}</button>}
         {selected ? <><button className="continue-manage-btn" onClick={() => switchSection("instances")}><SlidersHorizontal size={16} /> <span>{t("Manage instance", "Настроить инстанцию")}</span></button><button type="button" className="continue-folder-btn" onClick={() => void openSelectedFolder()} title={t("Open instance folder", "Открыть папку инстанции")} aria-label={t("Open instance folder", "Открыть папку инстанции")}><FolderOpen size={16} /></button></> : <button className="primary-button" onClick={() => switchSection("instances")}><Plus size={16} /> {t("New instance", "Новая инстанция")}</button>}
       </div>
     </div>
