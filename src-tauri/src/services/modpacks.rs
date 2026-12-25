@@ -313,7 +313,7 @@ impl ModpackService {
         curseforge: Arc<CurseForgeService>,
     ) -> Self {
         let client = Client::builder()
-            .user_agent("lynapp/2.0.0-beta.4")
+            .user_agent("lynapp/2.0.0-beta.5")
             .timeout(Duration::from_secs(900))
             .build()
             .unwrap_or_else(|_| Client::new());

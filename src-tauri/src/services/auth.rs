@@ -186,7 +186,7 @@ pub struct AuthService {
 impl AuthService {
     pub fn new(store: Arc<JsonStore>) -> Self {
         let client = Client::builder()
-            .user_agent("lynapp/2.0.0-beta.4")
+            .user_agent("lynapp/2.0.0-beta.5")
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| Client::new());
