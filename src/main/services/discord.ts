@@ -6,7 +6,7 @@ import type { LauncherInstance, LauncherSettings, ModLoader } from "@shared/type
 import { tr } from "../i18n";
 
 const CLIENT_ID = "1561667019735302184";
-const LOGO_URL = "https://raw.githubusercontent.com/L1ceX/lynapp/main/build/icon.png";
+const LOGO_URL = "https://raw.githubusercontent.com/L1ceX/lynapp/main/src-tauri/icons/icon.png";
 const PROJECT_URL = "https://github.com/L1ceX/lynapp";
 const RETRY_MS = 15000;
 const PIPE_COUNT = 10;

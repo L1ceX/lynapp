@@ -133,7 +133,10 @@ class NbtReader {
     return val;
   }
 
-  readPayload(tagType: number): NbtValue {
+  readPayload(tagType: number, depth = 0): NbtValue {
+    if (depth > 512) {
+      throw new Error("NBT nesting depth exceeded");
+    }
     switch (tagType) {
       case 1:
         return this.readInt8();
@@ -166,7 +169,7 @@ class NbtReader {
         if (len > 1000000) throw new Error("NBT list too large");
         const out: NbtValue[] = [];
         for (let i = 0; i < len; i += 1) {
-          out.push(this.readPayload(elemType));
+          out.push(this.readPayload(elemType, depth + 1));
         }
         return out;
       }
@@ -180,7 +183,7 @@ class NbtReader {
             break;
           }
           const name = this.readString();
-          compound[name] = this.readPayload(type);
+          compound[name] = this.readPayload(type, depth + 1);
         }
         if (!ended) {
           throw new Error("Unexpected end of NBT compound tag");

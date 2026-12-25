@@ -286,9 +286,10 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(IPC.deleteScreenshot, (_event, instanceId: string, fileName: string) => content.deleteScreenshot(instanceId, fileName));
 
   ipcMain.handle(IPC.updateSettings, async (_event, patch: Partial<LauncherSettings>) => {
+    const prev = (await store.getData()).settings;
     const settings = await store.update((data) => {
       const current = data.settings;
-      data.settings = {
+      const next: LauncherSettings = {
         ...current,
         ...patch,
         theme: { ...current.theme, ...(patch.theme ?? {}) },
@@ -296,11 +297,18 @@ export function registerIpcHandlers(): void {
         versionTypes: { ...current.versionTypes, ...(patch.versionTypes ?? {}) },
         javaPaths: { ...(current.javaPaths ?? {}), ...(patch.javaPaths ?? {}) }
       };
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === null) {
+          delete (next as unknown as Record<string, unknown>)[key];
+        }
+      }
+      data.settings = next;
       setMainLanguage(data.settings.language);
       return data.settings;
     });
     discord.applySettings(settings);
-    configureUpdater(settings.betaUpdates, settings.updateEdition);
+    const updaterChanged = prev.betaUpdates !== settings.betaUpdates || prev.updateEdition !== settings.updateEdition;
+    configureUpdater(settings.betaUpdates, settings.updateEdition, updaterChanged);
     return settings;
   });
 

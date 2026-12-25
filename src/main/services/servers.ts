@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import dns from "node:dns/promises";
 import { existsSync } from "node:fs";
-import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import type { ServerEntry, ServerPingResult } from "@shared/types";
@@ -191,6 +191,7 @@ export class ServerService {
   }
 
   private async writeEntriesAtomic(instanceDir: string, entries: RawServerNbtEntry[]): Promise<void> {
+    await mkdir(instanceDir, { recursive: true });
     const file = path.join(instanceDir, "servers.dat");
     const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
     try {
@@ -215,15 +216,18 @@ export class ServerService {
   }
 
   private toServerEntries(raw: RawServerNbtEntry[]): ServerEntry[] {
-    return raw.map((item) => ({
-      name: item.name,
-      ip: item.ip,
-      iconDataUrl: item.icon
-        ? item.icon.startsWith("data:image/")
-          ? item.icon
-          : `data:image/png;base64,${item.icon}`
-        : undefined
-    }));
+    return raw.map((item) => {
+      const cleanIcon = item.icon?.replace(/[\r\n]+/g, "");
+      return {
+        name: item.name,
+        ip: item.ip,
+        iconDataUrl: cleanIcon
+          ? cleanIcon.startsWith("data:image/")
+            ? cleanIcon
+            : `data:image/png;base64,${cleanIcon}`
+          : undefined
+      };
+    });
   }
 
   async list(instanceId: string): Promise<ServerEntry[]> {

@@ -61,6 +61,8 @@ export function useVisuals(deps: Pick<CoreState, "bootstrap" | "setBootstrap" | 
 
   const [animsOn, setAnimsOn] = useState(true);
 
+  const [liquidGlass, setLiquidGlass] = useState(true);
+
   const [animSpeed, setAnimSpeed] = useState(100);
 
   const [effects, setEffects] = useState<EffectsSettings>({ ...EFFECTS_DEFAULTS });
@@ -261,7 +263,8 @@ export function useVisuals(deps: Pick<CoreState, "bootstrap" | "setBootstrap" | 
       glowEnabled: bootstrap.settings.glowEnabled ?? true,
       glowSize: bootstrap.settings.glowSize ?? 100,
       glowSpeed: Math.min(bootstrap.settings.glowSpeed ?? 100, 150),
-      animationsEnabled: bootstrap.settings.animationsEnabled ?? true
+      animationsEnabled: bootstrap.settings.animationsEnabled ?? true,
+      liquidGlass: bootstrap.settings.liquidGlass ?? true
     };
     const prefsSig = JSON.stringify(prefsVal);
     const motionVal = {
@@ -279,6 +282,7 @@ export function useVisuals(deps: Pick<CoreState, "bootstrap" | "setBootstrap" | 
       setGlowSize(prefsVal.glowSize);
       setGlowSpeed(prefsVal.glowSpeed);
       setAnimsOn(prefsVal.animationsEnabled);
+      setLiquidGlass(prefsVal.liquidGlass);
     }
     if (motionSaveTimer.current === null && motionInFlight.current === 0 && motionSig !== prev?.motion) {
       setAnimSpeed(motionVal.animationSpeed);
@@ -383,7 +387,8 @@ export function useVisuals(deps: Pick<CoreState, "bootstrap" | "setBootstrap" | 
     glowSpeedRef.current = glowSpeed;
     animsRef.current = animsOn;
     root.classList.toggle("no-anim", !animsOn);
-  }, [theme, glowOn, glowSize, glowSpeed, animsOn]);
+    root.classList.toggle("liquid-glass", liquidGlass);
+  }, [theme, glowOn, glowSize, glowSpeed, animsOn, liquidGlass]);
 
   async function persistTheme(next: Record<string, string>): Promise<void> {
     themeInFlight.current += 1;
@@ -424,7 +429,7 @@ export function useVisuals(deps: Pick<CoreState, "bootstrap" | "setBootstrap" | 
     setStatus(t(`Theme: ${found.label}`, `Тема: ${found.label}`));
   }
 
-  function savePrefs(next: { glowEnabled: boolean; glowSize: number; glowSpeed: number; animationsEnabled: boolean }): void {
+  function savePrefs(next: { glowEnabled: boolean; glowSize: number; glowSpeed: number; animationsEnabled: boolean; liquidGlass: boolean }): void {
     if (prefsSaveTimer.current !== null) window.clearTimeout(prefsSaveTimer.current);
     const snapshot = { ...next };
     prefsSaveTimer.current = window.setTimeout(() => {
@@ -436,7 +441,8 @@ export function useVisuals(deps: Pick<CoreState, "bootstrap" | "setBootstrap" | 
             glowEnabled: settings.glowEnabled ?? true,
             glowSize: settings.glowSize ?? 100,
             glowSpeed: Math.min(settings.glowSpeed ?? 100, 150),
-            animationsEnabled: settings.animationsEnabled ?? true
+            animationsEnabled: settings.animationsEnabled ?? true,
+            liquidGlass: settings.liquidGlass ?? true
           });
         }
         setBootstrap((current) => current ? { ...current, settings } : current);
@@ -449,22 +455,27 @@ export function useVisuals(deps: Pick<CoreState, "bootstrap" | "setBootstrap" | 
 
   function setGlowEnabled(value: boolean): void {
     setGlowOn(value);
-    savePrefs({ glowEnabled: value, glowSize, glowSpeed, animationsEnabled: animsOn });
+    savePrefs({ glowEnabled: value, glowSize, glowSpeed, animationsEnabled: animsOn, liquidGlass });
   }
 
   function setGlowSizeValue(value: number): void {
     setGlowSize(value);
-    savePrefs({ glowEnabled: glowOn, glowSize: value, glowSpeed, animationsEnabled: animsOn });
+    savePrefs({ glowEnabled: glowOn, glowSize: value, glowSpeed, animationsEnabled: animsOn, liquidGlass });
   }
 
   function setGlowSpeedValue(value: number): void {
     setGlowSpeed(value);
-    savePrefs({ glowEnabled: glowOn, glowSize, glowSpeed: value, animationsEnabled: animsOn });
+    savePrefs({ glowEnabled: glowOn, glowSize, glowSpeed: value, animationsEnabled: animsOn, liquidGlass });
   }
 
   function setAnimsEnabled(value: boolean): void {
     setAnimsOn(value);
-    savePrefs({ glowEnabled: glowOn, glowSize, glowSpeed, animationsEnabled: value });
+    savePrefs({ glowEnabled: glowOn, glowSize, glowSpeed, animationsEnabled: value, liquidGlass });
+  }
+
+  function setLiquidGlassEnabled(value: boolean): void {
+    setLiquidGlass(value);
+    savePrefs({ glowEnabled: glowOn, glowSize, glowSpeed, animationsEnabled: animsOn, liquidGlass: value });
   }
 
   async function setFontFamilyValue(id: string, announce = true): Promise<void> {
@@ -685,6 +696,8 @@ export function useVisuals(deps: Pick<CoreState, "bootstrap" | "setBootstrap" | 
     setGlowSpeed,
     animsOn,
     setAnimsOn,
+    liquidGlass,
+    setLiquidGlass,
     animSpeed,
     setAnimSpeed,
     effects,
@@ -710,6 +723,7 @@ export function useVisuals(deps: Pick<CoreState, "bootstrap" | "setBootstrap" | 
     setGlowSizeValue,
     setGlowSpeedValue,
     setAnimsEnabled,
+    setLiquidGlassEnabled,
     fontFamily,
     customFonts,
     systemFonts,

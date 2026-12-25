@@ -1,4 +1,5 @@
 import { app, safeStorage } from "electron";
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { cp, lstat, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -52,6 +53,34 @@ function encryptAccountSecrets(account: AccountState, locked?: Partial<Record<Se
   return copy ?? account;
 }
 
+function decryptRawDpapiWindows(raw: Buffer): string | null {
+  if (process.platform !== "win32" || !raw.length) return null;
+  const prefix = raw.subarray(0, 3).toString("utf8");
+  if (prefix === "v10" || prefix === "v11") return null;
+  try {
+    const out = execFileSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Add-Type -AssemblyName System.Security; $b = [Convert]::FromBase64String($env:LYNAPP_DPAPI_B64); $p = [Security.Cryptography.ProtectedData]::Unprotect($b, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser); [Console]::Out.Write([Convert]::ToBase64String($p))"
+      ],
+      {
+        env: { ...process.env, LYNAPP_DPAPI_B64: raw.toString("base64") },
+        windowsHide: true,
+        timeout: 8000,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"]
+      }
+    ).trim();
+    if (!out) return null;
+    return Buffer.from(out, "base64").toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
 function decryptAccounts(accounts: AccountState[], lockedSecrets: Map<string, Partial<Record<SecretAccountField, string>>>): boolean {
   const canEncrypt = canEncryptSecrets();
   let needsRewrite = false;
@@ -70,12 +99,19 @@ function decryptAccounts(accounts: AccountState[], lockedSecrets: Map<string, Pa
           lockedCount += 1;
           continue;
         }
+        const raw = Buffer.from(value.slice(SECRET_PREFIX.length), "base64");
         try {
-          account[field] = safeStorage.decryptString(Buffer.from(value.slice(SECRET_PREFIX.length), "base64"));
+          account[field] = safeStorage.decryptString(raw);
         } catch {
-          delete account[field];
-          unreadable = true;
-          needsRewrite = true;
+          const fallback = decryptRawDpapiWindows(raw);
+          if (fallback !== null) {
+            account[field] = fallback;
+            needsRewrite = true;
+          } else {
+            delete account[field];
+            unreadable = true;
+            needsRewrite = true;
+          }
         }
       } else if (canEncrypt) {
         needsRewrite = true;
@@ -147,6 +183,7 @@ function defaultSettings(): LauncherSettings {
     glowSpeed: 100,
     animationsEnabled: true,
     animationSpeed: 100,
+    liquidGlass: true,
     effects: { ...EFFECTS_DEFAULTS },
     activeSkinId: null,
     fontFamily: ""

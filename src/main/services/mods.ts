@@ -32,7 +32,7 @@ interface ModrinthVersion {
   dependencies?: ModrinthDependencyRef[];
 }
 
-const modrinthHeaders = { "User-Agent": "lynapp/1.1.0-beta.8" };
+const modrinthHeaders = { "User-Agent": "lynapp/1.1.0-beta.9" };
 
 async function fetchModrinth(input: string | URL, init: RequestInit = {}, timeoutMs = 12000): Promise<Response> {
   const headers = { ...modrinthHeaders, ...(init.headers as Record<string, string> | undefined) };
@@ -205,7 +205,7 @@ export async function targetDirectories(instance: LauncherInstance, projectType:
 }
 
 async function downloadFile(url: string, target: string, onBytes?: BytesCallback): Promise<void> {
-  const { buffer } = await readUrlBytes(url, { "User-Agent": "lynapp/1.1.0-beta.8" }, undefined, (received, total) => onBytes?.(received, total), 15 * 60 * 1000);
+  const { buffer } = await readUrlBytes(url, { "User-Agent": "lynapp/1.1.0-beta.9" }, undefined, (received, total) => onBytes?.(received, total), 15 * 60 * 1000);
   await writeFile(target, buffer);
 }
 
@@ -817,26 +817,42 @@ export class ModService {
     const mrTracked = tracked.filter((item) => item.provider === "modrinth");
     const hashes = [...new Set(mrTracked.map((item) => item.sha1))];
     let anyApiFailure = false;
-    let current: Record<string, ModrinthVersion> = {};
-    if (hashes.length) {
-      const currentRes = await this.postVersionFiles("https://api.modrinth.com/v2/version_files", { hashes, algorithm: "sha1" });
-      current = currentRes.data;
-      if (!currentRes.ok) anyApiFailure = true;
+    const types = [...new Set(mrTracked.map((item) => item.projectType))].filter(
+      (projectType) => !(projectType === "mod" && instance.loader === "vanilla")
+    );
+
+    const currentChunks: string[][] = [];
+    for (let i = 0; i < hashes.length; i += 250) {
+      currentChunks.push(hashes.slice(i, i + 250));
     }
-    const latestByHash: Record<string, ModrinthVersion> = {};
-    const types = [...new Set(mrTracked.map((item) => item.projectType))];
+    const updatePayloads: Array<Record<string, unknown>> = [];
     for (const projectType of types) {
-      if (projectType === "mod" && instance.loader === "vanilla") continue;
       const group = [...new Set(mrTracked.filter((item) => item.projectType === projectType).map((item) => item.sha1))];
       const loaders = loadersFor(projectType, instance);
-      const res = await this.postVersionFiles("https://api.modrinth.com/v2/version_files/update", {
-        hashes: group,
-        algorithm: "sha1",
-        loaders,
-        game_versions: [instance.gameVersion]
-      });
-      if (!res.ok) anyApiFailure = true;
-      Object.assign(latestByHash, res.data);
+      for (let i = 0; i < group.length; i += 250) {
+        updatePayloads.push({
+          hashes: group.slice(i, i + 250),
+          algorithm: "sha1",
+          loaders,
+          game_versions: [instance.gameVersion]
+        });
+      }
+    }
+
+    const [currentParts, updateParts] = await Promise.all([
+      Promise.all(currentChunks.map((chunk) => this.postVersionFiles("https://api.modrinth.com/v2/version_files", { hashes: chunk, algorithm: "sha1" }))),
+      Promise.all(updatePayloads.map((body) => this.postVersionFiles("https://api.modrinth.com/v2/version_files/update", body)))
+    ]);
+
+    const current: Record<string, ModrinthVersion> = {};
+    for (const part of currentParts) {
+      if (!part.ok) anyApiFailure = true;
+      Object.assign(current, part.data);
+    }
+    const latestByHash: Record<string, ModrinthVersion> = {};
+    for (const part of updateParts) {
+      if (!part.ok) anyApiFailure = true;
+      Object.assign(latestByHash, part.data);
     }
 
     const byKey = new Map<string, ContentUpdateInfo>();

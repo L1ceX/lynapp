@@ -17,7 +17,7 @@ const MINECRAFT_GAME_ID = 432;
 const BUILTIN_API_KEY = String(import.meta.env.MAIN_VITE_CURSEFORGE_API_KEY ?? "").trim();
 
 export const curseForgeAvailable = BUILTIN_API_KEY.length > 0;
-const USER_AGENT = "lynapp/1.1.0-beta.8";
+const USER_AGENT = "lynapp/1.1.0-beta.9";
 
 const CLASS_IDS: Record<ModrinthProjectType, number> = {
   mod: 6,
@@ -836,15 +836,34 @@ export class CurseForgeService {
     });
   }
 
+  async getFilesByIds(fileIds: number[]): Promise<Map<number, CfFile>> {
+    const out = new Map<number, CfFile>();
+    const unique = [...new Set(fileIds.filter((id) => Number.isInteger(id) && id > 0))];
+    if (!curseForgeAvailable || !unique.length) return out;
+    const chunks: number[][] = [];
+    for (let start = 0; start < unique.length; start += 500) {
+      chunks.push(unique.slice(start, start + 500));
+    }
+    const parts = await Promise.all(
+      chunks.map((chunk) =>
+        this.request<{ data: CfFile[] }>("/mods/files", { method: "POST", body: { fileIds: chunk } }).catch(() => ({ data: [] as CfFile[] }))
+      )
+    );
+    for (const part of parts) {
+      for (const f of part.data ?? []) out.set(f.id, f);
+    }
+    return out;
+  }
+
   async checkUpdatesForItems(instance: LauncherInstance, items: CfTrackedItem[], onApiError?: () => void): Promise<Map<string, ContentUpdateInfo>> {
     const out = new Map<string, ContentUpdateInfo>();
     if (!curseForgeAvailable || !items.length) return out;
 
     const fpByKey = new Map<string, number>();
-    for (const item of items) {
+    await Promise.all(items.map(async (item) => {
       const fp = await cfFingerprintCached(item.foundPath).catch(() => 0);
       if (fp > 0) fpByKey.set(`${item.projectType}:${item.fileName}`, fp);
-    }
+    }));
     const matchesByFp = await this.matchFingerprints([...fpByKey.values()], onApiError);
 
     const tasks = items.map((item) => {
@@ -859,93 +878,200 @@ export class CurseForgeService {
       return { item, key, fp, match, modId };
     }).filter((task): task is { item: CfTrackedItem; key: string; fp: number; match: CfFingerprintMatch | undefined; modId: string } => Boolean(task.modId));
 
-    let index = 0;
-    const worker = async (): Promise<void> => {
-      while (index < tasks.length) {
-        const current = tasks[index];
-        index += 1;
-        try {
-          const rawFiles = await this.allFilesFor(current.modId, instance.gameVersion);
-          const usableFiles = rawFiles.filter((f) => isUsableCfFile(f, current.item.projectType));
-          if (!usableFiles.length) continue;
-          const fallbackLoaders = inferModLoaders(usableFiles);
-          const fallbackVersions = inferModGameVersions(usableFiles);
-          const baseName = current.item.fileName.replace(/\.disabled$/i, "").toLowerCase();
-          const itemSha1 = current.item.sha1?.toLowerCase();
-          const matchedSelf = current.match?.file && String(current.match.id) === current.modId ? current.match.file : undefined;
-          const now = matchedSelf
-            ?? (current.fp > 0 ? rawFiles.find((f) => f.fileFingerprint === current.fp) : undefined)
-            ?? (itemSha1 ? rawFiles.find((f) => sha1Of(f) === itemSha1) : undefined)
-            ?? (current.item.versionId ? rawFiles.find((f) => String(f.id) === current.item.versionId) : undefined)
-            ?? rawFiles.find((f) => f.fileName.toLowerCase() === baseName || sanitizeFilePart(f.fileName).toLowerCase() === baseName);
+    if (!tasks.length) return out;
 
-          const canUpdate = !(current.item.projectType === "mod" && instance.loader === "vanilla");
-          const compatibleFiles = canUpdate
-            ? usableFiles.filter((f) => toCfVersionInfo(f, instance, current.item.projectType, fallbackLoaders, fallbackVersions).compatible)
-            : [];
-          const latestFile = pickFile(compatibleFiles);
-          const nowInfo = now ? toCfVersionInfo(now, instance, current.item.projectType, fallbackLoaders, fallbackVersions) : undefined;
-          const nowCompatible = nowInfo ? nowInfo.compatible : true;
-          const baselineDate = now?.fileDate ?? current.item.installedDate ?? "";
+    const cfMods = await this.getModsByIds(tasks.map((t) => Number(t.modId)));
 
-          const sameQuiltSibling = Boolean(
-            now &&
-            latestFile &&
-            nowCompatible &&
-            instance.loader === "quilt" &&
-            current.item.projectType === "mod" &&
-            nowInfo?.loaders.includes("quilt") &&
-            !toCfVersionInfo(latestFile, instance, current.item.projectType, fallbackLoaders, fallbackVersions).loaders.includes("quilt") &&
-            isSameReleaseVersion(latestFile, now, current.item.currentVersionNumber)
-          );
-          const sameVersionAlreadyInstalled = Boolean(
-            latestFile &&
-            nowCompatible &&
-            (now || current.item.currentVersionNumber) &&
-            isSameReleaseVersion(latestFile, now, current.item.currentVersionNumber)
-          );
-
-          let isNewer = Boolean(
-            latestFile &&
-            !sameQuiltSibling &&
-            !sameVersionAlreadyInstalled &&
-            (now ? latestFile.id !== now.id : sanitizeFilePart(latestFile.fileName).toLowerCase() !== baseName) &&
-            (!nowCompatible || !baselineDate || (latestFile.fileDate ?? "") > baselineDate)
-          );
-
-          let blockedExtra: { distributionBlocked: true; websiteUrl?: string } | undefined;
-          if (isNewer && latestFile && !latestFile.downloadUrl) {
-            const latestSha1 = sha1Of(latestFile);
-            const mrUrl = latestSha1 ? (await this.modrinthUrlsBySha1([latestSha1])).get(latestSha1) : undefined;
-            if (!mrUrl) {
-              if (current.item.provider === "modrinth") {
-                isNewer = false;
-              } else {
-                const modMeta = await this.mod(current.modId);
-                blockedExtra = {
-                  distributionBlocked: true,
-                  websiteUrl: cfFilePageUrl(modMeta?.links?.websiteUrl, latestFile.id) ?? modMeta?.links?.websiteUrl
-                };
-              }
+    const neededFileIds: number[] = [];
+    const fallbackModIds = new Set<string>();
+    for (const task of tasks) {
+      const modNum = Number(task.modId);
+      const matchedSelf = task.match?.file && String(task.match.id) === task.modId ? task.match.file : undefined;
+      if (!matchedSelf && task.item.versionId && /^\d+$/.test(task.item.versionId)) {
+        neededFileIds.push(Number(task.item.versionId));
+      }
+      const cm = cfMods.get(modNum);
+      if (cm) {
+        const existingIds = new Set((cm.latestFiles ?? []).map((f) => f.id));
+        let foundForGv = false;
+        for (const fi of cm.latestFilesIndexes ?? []) {
+          if (fi.gameVersion === instance.gameVersion) {
+            foundForGv = true;
+            if (fi.fileId && !existingIds.has(fi.fileId)) {
+              neededFileIds.push(fi.fileId);
             }
           }
+        }
+        if (!foundForGv && task.item.provider === "curseforge") {
+          const hasGvInLatest = (cm.latestFiles ?? []).some((f) => (f.gameVersions ?? []).includes(instance.gameVersion));
+          if (!hasGvInLatest && !(cm.latestFilesIndexes ?? []).length) {
+            fallbackModIds.add(task.modId);
+          }
+        }
+      } else if (task.item.provider === "curseforge") {
+        fallbackModIds.add(task.modId);
+      }
+    }
 
-          out.set(current.key, {
-            projectId: current.modId,
-            projectType: current.item.projectType,
-            fileName: current.item.fileName,
-            currentVersionId: now ? String(now.id) : current.item.versionId,
-            currentVersionNumber: now ? cleanVersionNumber(now) : current.item.currentVersionNumber,
-            latest: isNewer && latestFile ? toCfVersionInfo(latestFile, instance, current.item.projectType, fallbackLoaders, fallbackVersions, blockedExtra) : null,
-            incompatible: now && current.item.projectType === "mod" ? cfIncompatibility(now, instance, fallbackLoaders, fallbackVersions) : undefined
-          });
+    const fallbackList = [...fallbackModIds];
+    const fallbackFiles = new Map<string, CfFile[]>();
+    let fbIndex = 0;
+    const fbWorker = async (): Promise<void> => {
+      while (fbIndex < fallbackList.length) {
+        const mid = fallbackList[fbIndex];
+        fbIndex += 1;
+        try {
+          fallbackFiles.set(mid, await this.allFilesFor(mid, instance.gameVersion));
         } catch {
           onApiError?.();
         }
       }
     };
 
-    await Promise.all(Array.from({ length: Math.min(4, tasks.length) }, () => worker()));
+    const [batchFiles] = await Promise.all([
+      this.getFilesByIds(neededFileIds),
+      Promise.all(Array.from({ length: Math.min(8, fallbackList.length) }, () => fbWorker()))
+    ]);
+
+    const pending: Array<{
+      key: string;
+      modId: string;
+      modNum: number;
+      provider: string;
+      projectType: ModrinthProjectType;
+      fileName: string;
+      currentVersionId?: string;
+      currentVersionNumber?: string;
+      latestFile?: CfFile;
+      isNewer: boolean;
+      fallbackLoaders: ModLoader[];
+      fallbackVersions: string[];
+      incompatible?: ContentIncompatibility;
+    }> = [];
+    const blockedSha1s: string[] = [];
+
+    for (const current of tasks) {
+      const modNum = Number(current.modId);
+      const cm = cfMods.get(modNum);
+      const matchedSelf = current.match?.file && String(current.match.id) === current.modId ? current.match.file : undefined;
+      const byFileId = new Map<number, CfFile>();
+      if (matchedSelf) byFileId.set(matchedSelf.id, matchedSelf);
+      if (cm) {
+        for (const f of cm.latestFiles ?? []) byFileId.set(f.id, f);
+        for (const fi of cm.latestFilesIndexes ?? []) {
+          if (fi.fileId) {
+            const f = batchFiles.get(fi.fileId);
+            if (f) byFileId.set(f.id, f);
+          }
+        }
+      }
+      if (current.item.versionId && /^\d+$/.test(current.item.versionId)) {
+        const f = batchFiles.get(Number(current.item.versionId));
+        if (f) byFileId.set(f.id, f);
+      }
+      for (const f of fallbackFiles.get(current.modId) ?? []) byFileId.set(f.id, f);
+
+      const rawFiles = [...byFileId.values()];
+      const usableFiles = rawFiles.filter((f) => isUsableCfFile(f, current.item.projectType));
+      if (!usableFiles.length) continue;
+      const fallbackLoaders = inferModLoaders(usableFiles, cm);
+      const fallbackVersions = inferModGameVersions(usableFiles, cm);
+      const baseName = current.item.fileName.replace(/\.disabled$/i, "").toLowerCase();
+      const itemSha1 = current.item.sha1?.toLowerCase();
+      const now = matchedSelf
+        ?? (current.fp > 0 ? rawFiles.find((f) => f.fileFingerprint === current.fp) : undefined)
+        ?? (itemSha1 ? rawFiles.find((f) => sha1Of(f) === itemSha1) : undefined)
+        ?? (current.item.versionId ? rawFiles.find((f) => String(f.id) === current.item.versionId) : undefined)
+        ?? rawFiles.find((f) => f.fileName.toLowerCase() === baseName || sanitizeFilePart(f.fileName).toLowerCase() === baseName);
+
+      const canUpdate = !(current.item.projectType === "mod" && instance.loader === "vanilla");
+      const compatibleFiles = canUpdate
+        ? usableFiles.filter((f) => toCfVersionInfo(f, instance, current.item.projectType, fallbackLoaders, fallbackVersions).compatible)
+        : [];
+      const latestFile = pickFile(compatibleFiles);
+      const nowInfo = now ? toCfVersionInfo(now, instance, current.item.projectType, fallbackLoaders, fallbackVersions) : undefined;
+      const nowCompatible = nowInfo ? nowInfo.compatible : true;
+      const baselineDate = now?.fileDate ?? current.item.installedDate ?? "";
+
+      const sameQuiltSibling = Boolean(
+        now &&
+        latestFile &&
+        nowCompatible &&
+        instance.loader === "quilt" &&
+        current.item.projectType === "mod" &&
+        nowInfo?.loaders.includes("quilt") &&
+        !toCfVersionInfo(latestFile, instance, current.item.projectType, fallbackLoaders, fallbackVersions).loaders.includes("quilt") &&
+        isSameReleaseVersion(latestFile, now, current.item.currentVersionNumber)
+      );
+      const sameVersionAlreadyInstalled = Boolean(
+        latestFile &&
+        nowCompatible &&
+        (now || current.item.currentVersionNumber) &&
+        isSameReleaseVersion(latestFile, now, current.item.currentVersionNumber)
+      );
+
+      const isNewer = Boolean(
+        latestFile &&
+        !sameQuiltSibling &&
+        !sameVersionAlreadyInstalled &&
+        (now ? latestFile.id !== now.id : sanitizeFilePart(latestFile.fileName).toLowerCase() !== baseName) &&
+        (!nowCompatible || !baselineDate || (latestFile.fileDate ?? "") > baselineDate)
+      );
+
+      if (isNewer && latestFile && !latestFile.downloadUrl) {
+        const s = sha1Of(latestFile);
+        if (s) blockedSha1s.push(s);
+      }
+
+      pending.push({
+        key: current.key,
+        modId: current.modId,
+        modNum,
+        provider: current.item.provider ?? "curseforge",
+        projectType: current.item.projectType,
+        fileName: current.item.fileName,
+        currentVersionId: now ? String(now.id) : current.item.versionId,
+        currentVersionNumber: now ? cleanVersionNumber(now) : current.item.currentVersionNumber,
+        latestFile,
+        isNewer,
+        fallbackLoaders,
+        fallbackVersions,
+        incompatible: now && current.item.projectType === "mod" ? cfIncompatibility(now, instance, fallbackLoaders, fallbackVersions) : undefined
+      });
+    }
+
+    const mrFallbackUrls = blockedSha1s.length ? await this.modrinthUrlsBySha1(blockedSha1s) : new Map<string, string>();
+
+    for (const p of pending) {
+      let isNewer = p.isNewer;
+      let blockedExtra: { distributionBlocked: true; websiteUrl?: string } | undefined;
+      if (isNewer && p.latestFile && !p.latestFile.downloadUrl) {
+        const latestSha1 = sha1Of(p.latestFile);
+        const mrUrl = latestSha1 ? mrFallbackUrls.get(latestSha1) : undefined;
+        if (!mrUrl) {
+          if (p.provider === "modrinth") {
+            isNewer = false;
+          } else {
+            const baseWeb = cfMods.get(p.modNum)?.links?.websiteUrl;
+            blockedExtra = {
+              distributionBlocked: true,
+              websiteUrl: cfFilePageUrl(baseWeb, p.latestFile.id) ?? baseWeb
+            };
+          }
+        }
+      }
+
+      out.set(p.key, {
+        projectId: p.modId,
+        projectType: p.projectType,
+        fileName: p.fileName,
+        currentVersionId: p.currentVersionId,
+        currentVersionNumber: p.currentVersionNumber,
+        latest: isNewer && p.latestFile ? toCfVersionInfo(p.latestFile, instance, p.projectType, p.fallbackLoaders, p.fallbackVersions, blockedExtra) : null,
+        incompatible: p.incompatible
+      });
+    }
+
     return out;
   }
 

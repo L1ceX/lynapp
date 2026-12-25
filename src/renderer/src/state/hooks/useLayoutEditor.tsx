@@ -52,7 +52,11 @@ export function useLayoutEditor(deps: Pick<CoreState, "bootstrap" | "instanceTab
 
   async function emergencyResetLayout(): Promise<void> {
     try {
-      const settings = await getLauncherApi().updateSettings({ homeLayout: undefined, navLayout: undefined, pageLayouts: undefined });
+      const settings = await getLauncherApi().updateSettings({
+        homeLayout: null as unknown as undefined,
+        navLayout: null as unknown as undefined,
+        pageLayouts: null as unknown as undefined
+      });
       withViewTransition(() => {
         setBootstrap((current) => (current ? { ...current, settings } : current));
         setSettingsDraft(settings);
