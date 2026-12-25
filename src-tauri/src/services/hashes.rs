@@ -1,22 +1,75 @@
 use once_cell::sync::Lazy;
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 use std::sync::Mutex;
 
 static SHA1_CACHE: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static CF_FP_CACHE: Lazy<Mutex<HashMap<String, u32>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
-fn cache_key(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
+pub fn parallel_map<T, R, F>(items: &[T], max_threads: usize, f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let hw = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let workers = hw.clamp(1, max_threads.max(1)).min(items.len());
+    if workers <= 1 || items.len() <= 2 {
+        return items.iter().map(&f).collect();
+    }
+    let chunk_size = (items.len() + workers - 1) / workers;
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in items.chunks(chunk_size) {
+            let f_ref = &f;
+            handles.push(s.spawn(move || chunk.iter().map(f_ref).collect::<Vec<R>>()));
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for h in handles {
+            if let Ok(part) = h.join() {
+                out.extend(part);
+            }
+        }
+        out
+    })
+}
+
+pub fn file_meta_stamp(meta: &fs::Metadata) -> (u64, u128) {
     let mtime = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    Some(format!("{}|{}|{}", path.to_string_lossy(), meta.len(), mtime))
+    (meta.len(), mtime)
+}
+
+fn cache_key(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    let (len, mtime) = file_meta_stamp(&meta);
+    Some(format!("{}|{}|{}", path.to_string_lossy(), len, mtime))
+}
+
+fn sha1_of_file_stream(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut h = Sha1::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
 }
 
 pub fn sha1_cached(path: &Path) -> Result<String, String> {
@@ -26,13 +79,10 @@ pub fn sha1_cached(path: &Path) -> Result<String, String> {
             return Ok(hit.clone());
         }
     }
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    let mut h = Sha1::new();
-    h.update(&bytes);
-    let digest = hex::encode(h.finalize());
+    let digest = sha1_of_file_stream(path)?;
     if let Some(k) = key {
         let mut map = SHA1_CACHE.lock().unwrap();
-        if map.len() > 4000 {
+        if map.len() > 8000 {
             map.clear();
         }
         map.insert(k, digest.clone());
@@ -88,12 +138,45 @@ pub fn cf_fingerprint_cached(path: &Path) -> Result<u32, String> {
     let fp = cf_murmur2(&bytes);
     if let Some(k) = key {
         let mut map = CF_FP_CACHE.lock().unwrap();
-        if map.len() > 4000 {
+        if map.len() > 8000 {
             map.clear();
         }
         map.insert(k, fp);
     }
     Ok(fp)
+}
+
+pub fn sha1_and_cf_fingerprint_cached(path: &Path) -> Result<(String, u32), String> {
+    let key = cache_key(path);
+    if let Some(ref k) = key {
+        let s_hit = SHA1_CACHE.lock().unwrap().get(k).cloned();
+        let f_hit = CF_FP_CACHE.lock().unwrap().get(k).copied();
+        if let (Some(s), Some(f)) = (s_hit, f_hit) {
+            return Ok((s, f));
+        }
+    }
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let mut h = Sha1::new();
+    h.update(&bytes);
+    let digest = hex::encode(h.finalize());
+    let fp = cf_murmur2(&bytes);
+    if let Some(k) = key {
+        {
+            let mut map = SHA1_CACHE.lock().unwrap();
+            if map.len() > 8000 {
+                map.clear();
+            }
+            map.insert(k.clone(), digest.clone());
+        }
+        {
+            let mut map = CF_FP_CACHE.lock().unwrap();
+            if map.len() > 8000 {
+                map.clear();
+            }
+            map.insert(k, fp);
+        }
+    }
+    Ok((digest, fp))
 }
 
 pub fn write_content_manifest(instance_dir: &Path, mods: &[crate::types::InstalledMod]) {

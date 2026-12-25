@@ -160,9 +160,14 @@ pub fn is_inside_instances_root(dir: &Path) -> bool {
     let resolved = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     #[cfg(windows)]
     {
-        let r = root.to_string_lossy().to_lowercase();
-        let d = resolved.to_string_lossy().to_lowercase();
-        d != r && (d.starts_with(&format!("{r}\\")) || d.starts_with(&format!("{r}/")))
+        let clean = |p: &Path| {
+            let s = p.to_string_lossy().to_lowercase();
+            let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            PathBuf::from(s)
+        };
+        let r = clean(&root);
+        let d = clean(&resolved);
+        d != r && d.starts_with(&r)
     }
     #[cfg(not(windows))]
     {

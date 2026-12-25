@@ -119,7 +119,11 @@ pub async fn update_settings(
                             continue;
                         }
                     }
-                    base_obj.insert(key.clone(), val.clone());
+                    if val.is_null() {
+                        base_obj.remove(key);
+                    } else {
+                        base_obj.insert(key.clone(), val.clone());
+                    }
                 }
             }
             let next: LauncherSettings =
@@ -405,7 +409,11 @@ pub async fn browse_java(
     let Some(file_path) = picked else {
         return Ok(None);
     };
-    let raw = file_path.to_string();
+    let fallback = file_path.to_string();
+    let raw = file_path
+        .into_path()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or(fallback);
     let (detected_major, normalized) =
         tokio::task::spawn_blocking(move || java::inspect_picked_path(&raw))
             .await
@@ -703,7 +711,11 @@ pub async fn pick_external_folder(
     let Some(folder_path) = picked else {
         return Ok(None);
     };
-    let folder = folder_path.to_string();
+    let fallback = folder_path.to_string();
+    let folder = folder_path
+        .into_path()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or(fallback);
     let launcher = state.importer.scan_folder(folder.clone()).await?;
     Ok(Some(PickedExternalFolder { folder, launcher }))
 }
@@ -766,9 +778,14 @@ pub async fn export_mrpack(
     let Some(save_path) = picked else {
         return Ok(None);
     };
+    let fallback = save_path.to_string();
+    let out_path = save_path
+        .into_path()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or(fallback);
     let out = state
         .modpacks
-        .export_instance(&instance_id, &save_path.to_string(), include)
+        .export_instance(&instance_id, &out_path, include)
         .await?;
     Ok(Some(out))
 }
@@ -1097,7 +1114,8 @@ pub async fn add_custom_font(app: AppHandle) -> Result<Option<AddCustomFontResul
     let Some(file_path) = picked else {
         return Ok(None);
     };
-    let src = PathBuf::from(file_path.to_string());
+    let fallback = file_path.to_string();
+    let src = file_path.into_path().unwrap_or_else(|_| PathBuf::from(fallback));
     tokio::task::spawn_blocking(move || {
         let meta = fs::metadata(&src).map_err(|e| e.to_string())?;
         if !meta.is_file() {

@@ -132,6 +132,12 @@ where
                     Err(_) if skip_locked => continue,
                     Err(e) => return Err(e.to_string()),
                 };
+                let mut probe = [0u8; 8192];
+                let first_n = match std::io::Read::read(&mut src_file, &mut probe) {
+                    Ok(n) => n,
+                    Err(_) if skip_locked => continue,
+                    Err(e) => return Err(e.to_string()),
+                };
                 let entry_opts = if meta.len() >= 4_000_000_000 {
                     options.large_file(true)
                 } else {
@@ -140,11 +146,12 @@ where
                 writer
                     .start_file(&rel, entry_opts)
                     .map_err(|e| e.to_string())?;
-                if let Err(e) = io::copy(&mut src_file, &mut writer) {
-                    if skip_locked {
-                        continue;
+                if first_n > 0 {
+                    std::io::Write::write_all(&mut writer, &probe[..first_n])
+                        .map_err(|e| e.to_string())?;
+                    if let Err(e) = io::copy(&mut src_file, &mut writer) {
+                        return Err(e.to_string());
                     }
-                    return Err(e.to_string());
                 }
             }
         }
@@ -166,6 +173,7 @@ pub fn list_zip_entries(zip_path: &Path) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+#[allow(dead_code)]
 pub fn read_zip_entry_bytes(zip_path: &Path, entry_name: &str) -> Result<Option<Vec<u8>>, String> {
     let file = File::open(zip_path).map_err(|e| e.to_string())?;
     let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;

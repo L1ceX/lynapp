@@ -22,8 +22,8 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const USER_AGENT: &str = "lynapp/2.0.0-beta.3";
-const LAUNCHER_VERSION: &str = "2.0.0-beta.3";
+const USER_AGENT: &str = "lynapp/2.0.0-beta.4";
+const LAUNCHER_VERSION: &str = "2.0.0-beta.4";
 const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const ASSET_OBJECT_ROOT: &str = "https://resources.download.minecraft.net";
 const LEGACY_LIBRARIES_ROOT: &str = "https://libraries.minecraft.net";
@@ -1920,7 +1920,7 @@ impl MinecraftService {
         let dir = get_minecraft_root().join("authlib-injector");
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let jar = dir.join("authlib-injector.jar");
-        if jar.exists() {
+        if jar.metadata().map(|m| m.is_file() && m.len() > 0).unwrap_or(false) {
             return Ok(jar);
         }
         let resp = self
@@ -1955,15 +1955,26 @@ impl MinecraftService {
     }
 
     async fn is_ely_available(&self) -> bool {
-        let res = tokio::time::timeout(
-            Duration::from_secs(6),
-            self.client.get("https://ely.by/").send(),
-        )
+        let res = tokio::time::timeout(Duration::from_secs(7), async {
+            let root = self.client.get("https://ely.by/").send().await.ok()?;
+            if !root.status().is_success() {
+                return Some(false);
+            }
+            let location = root
+                .headers()
+                .get("x-authlib-injector-api-location")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let Some(loc) = location else {
+                return Some(true);
+            };
+            let base = url::Url::parse("https://ely.by/").ok()?;
+            let api_url = base.join(&loc).ok()?;
+            let api = self.client.get(api_url).send().await.ok()?;
+            Some(api.status().is_success())
+        })
         .await;
-        match res {
-            Ok(Ok(resp)) => resp.status().is_success(),
-            _ => false,
-        }
+        matches!(res, Ok(Some(true)))
     }
 
     pub async fn prepare_launch<F>(

@@ -1,7 +1,9 @@
 use crate::i18n::{tr, tr_string};
 use crate::services::curseforge::{curseforge_available, project_type_for_class, CurseForgeService};
-use crate::services::hashes::{cf_fingerprint_cached, sha1_cached, write_content_manifest};
-use crate::services::ziputil::{list_zip_entries, read_zip_entry_bytes};
+use crate::services::hashes::{
+    cf_fingerprint_cached, file_meta_stamp, parallel_map, sha1_cached, write_content_manifest,
+};
+use crate::services::ziputil::list_zip_entries;
 use crate::store::JsonStore;
 use crate::types::{
     ContentImportAdded, ContentImportResult, ContentImportSkipped, InstalledMod, LauncherInstance,
@@ -10,17 +12,20 @@ use crate::types::{
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
+use futures_util::future::join_all;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
+use zip::ZipArchive;
 
 const KIND_ORDER: [&str; 4] = ["mod", "resourcepack", "shader", "datapack"];
 const DISABLED_SUFFIX: &str = ".disabled";
@@ -29,6 +34,23 @@ static TOML_MOD_ID_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"(?im)^\s*modId\s*=\s*["']([^"']+)["']"#).unwrap());
 static TOML_LOGO_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"logoFile\s*=\s*"([^"]+)""#).unwrap());
+
+#[derive(Clone, Default)]
+struct JarModMeta {
+    mod_ids: Vec<String>,
+    provides: Vec<String>,
+    depends: Vec<String>,
+}
+
+#[derive(Clone)]
+struct CachedArchiveInfo {
+    meta: JarModMeta,
+    icon_checked: bool,
+    icon_url: Option<String>,
+}
+
+static ARCHIVE_CACHE: Lazy<Mutex<HashMap<String, CachedArchiveInfo>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 
 fn kind_dir(kind: &str) -> &'static str {
     match kind {
@@ -72,19 +94,23 @@ fn mime_for_ext(ext: &str) -> Option<&'static str> {
 }
 
 fn entry_size(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(path) else {
         return 0;
     };
-    if meta.file_type().is_symlink() {
-        return 0;
-    }
-    if !meta.is_dir() {
-        return meta.len();
-    }
-    let mut total = 0u64;
-    if let Ok(entries) = fs::read_dir(path) {
-        for e in entries.flatten() {
+    for e in entries.flatten() {
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
             total = total.saturating_add(entry_size(&e.path()));
+        } else if ft.is_file() {
+            if let Ok(meta) = e.metadata() {
+                total = total.saturating_add(meta.len());
+            }
         }
     }
     total
@@ -148,12 +174,6 @@ fn classify_entries(names: &[String]) -> Option<&'static str> {
     None
 }
 
-struct JarModMeta {
-    mod_ids: Vec<String>,
-    provides: Vec<String>,
-    depends: Vec<String>,
-}
-
 fn is_builtin_mod_id(id: &str) -> bool {
     matches!(
         id,
@@ -171,139 +191,200 @@ fn is_builtin_mod_id(id: &str) -> bool {
     )
 }
 
-fn read_jar_mod_meta(path: &Path) -> JarModMeta {
-    let mut mod_ids = HashSet::new();
-    let mut provides = HashSet::new();
-    let mut depends = HashSet::new();
-    let add = |set: &mut HashSet<String>, raw: &str| {
-        let clean = raw.trim().to_lowercase();
-        if !clean.is_empty() && !is_builtin_mod_id(&clean) {
-            set.insert(clean);
-        }
+fn read_archive_entry(archive: &mut ZipArchive<BufReader<File>>, name: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut entry = archive.by_name(name).ok()?;
+    if entry.size() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((entry.size() as usize).min(max_bytes));
+    let mut limited = entry.by_ref().take((max_bytes + 1) as u64);
+    if limited.read_to_end(&mut buf).is_err() || buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+fn find_name_ci(names: &[(String, String)], wanted: &str) -> Option<String> {
+    let clean = wanted.trim().trim_start_matches("./").trim_start_matches('/').to_lowercase().replace('\\', "/");
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some((orig, _)) = names.iter().find(|(_, lower)| lower == &clean) {
+        return Some(orig.clone());
+    }
+    let suffix = format!("/{clean}");
+    names
+        .iter()
+        .find(|(_, lower)| lower.ends_with(&suffix))
+        .map(|(orig, _)| orig.clone())
+}
+
+fn load_icon_from_archive(
+    archive: &mut ZipArchive<BufReader<File>>,
+    names: &[(String, String)],
+    wanted: &str,
+) -> Option<String> {
+    let found = find_name_ci(names, wanted)?;
+    let ext = Path::new(&found).extension()?.to_str()?;
+    let mime = mime_for_ext(ext)?;
+    let bytes = read_archive_entry(archive, &found, 2 * 1024 * 1024)?;
+    Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+}
+
+fn inspect_archive(path: &Path, kind: &str, need_icon: bool) -> CachedArchiveInfo {
+    let mut meta = JarModMeta::default();
+    if kind != "mod" && !need_icon {
+        return CachedArchiveInfo {
+            meta,
+            icon_checked: false,
+            icon_url: None,
+        };
+    }
+
+    let Ok(file) = File::open(path) else {
+        return CachedArchiveInfo {
+            meta,
+            icon_checked: need_icon,
+            icon_url: None,
+        };
+    };
+    let Ok(mut archive) = ZipArchive::new(BufReader::new(file)) else {
+        return CachedArchiveInfo {
+            meta,
+            icon_checked: need_icon,
+            icon_url: None,
+        };
     };
 
-    if let Ok(Some(bytes)) = read_zip_entry_bytes(path, "fabric.mod.json") {
-        let text = String::from_utf8_lossy(&bytes).replace('\n', " ");
-        if let Ok(v) = serde_json::from_str::<Value>(&text) {
-            if let Some(id) = v.get("id").and_then(Value::as_str) {
-                add(&mut mod_ids, id);
+    let mut icon_url: Option<String> = None;
+
+    if kind == "mod" {
+        let mut mod_ids = HashSet::new();
+        let mut provides = HashSet::new();
+        let mut depends = HashSet::new();
+        let mut icon_candidates: Vec<String> = Vec::new();
+        let add = |set: &mut HashSet<String>, raw: &str| {
+            let clean = raw.trim().to_lowercase();
+            if !clean.is_empty() && !is_builtin_mod_id(&clean) {
+                set.insert(clean);
             }
-            if let Some(arr) = v.get("provides").and_then(Value::as_array) {
-                for p in arr {
-                    if let Some(s) = p.as_str() {
-                        add(&mut provides, s);
-                    } else if let Some(s) = p.get("id").and_then(Value::as_str) {
-                        add(&mut provides, s);
+        };
+
+        if let Some(bytes) = read_archive_entry(&mut archive, "fabric.mod.json", 2 * 1024 * 1024) {
+            let text = String::from_utf8_lossy(&bytes).replace(['\r', '\n'], " ");
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                if let Some(id) = v.get("id").and_then(Value::as_str) {
+                    add(&mut mod_ids, id);
+                }
+                if let Some(arr) = v.get("provides").and_then(Value::as_array) {
+                    for p in arr {
+                        if let Some(s) = p.as_str() {
+                            add(&mut provides, s);
+                        } else if let Some(s) = p.get("id").and_then(Value::as_str) {
+                            add(&mut provides, s);
+                        }
+                    }
+                }
+                if let Some(obj) = v.get("depends").and_then(Value::as_object) {
+                    for k in obj.keys() {
+                        add(&mut depends, k);
+                    }
+                }
+                if need_icon {
+                    if let Some(ic) = v.get("icon").and_then(|ic| {
+                        ic.as_str().or_else(|| {
+                            ic.as_object()
+                                .and_then(|o| o.values().filter_map(Value::as_str).next())
+                        })
+                    }) {
+                        icon_candidates.push(ic.to_string());
                     }
                 }
             }
-            if let Some(obj) = v.get("depends").and_then(Value::as_object) {
-                for k in obj.keys() {
-                    add(&mut depends, k);
-                }
-            }
         }
-    }
 
-    if let Ok(Some(bytes)) = read_zip_entry_bytes(path, "quilt.mod.json") {
-        if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-            if let Some(ql) = v.get("quilt_loader") {
-                if let Some(id) = ql.get("id").and_then(Value::as_str) {
-                    add(&mut mod_ids, id);
-                }
-                if let Some(arr) = ql.get("depends").and_then(Value::as_array) {
-                    for d in arr {
-                        if let Some(s) = d.as_str() {
-                            add(&mut depends, s);
-                        } else if d.get("optional").and_then(Value::as_bool) != Some(true) {
-                            if let Some(s) = d.get("id").and_then(Value::as_str) {
+        if let Some(bytes) = read_archive_entry(&mut archive, "quilt.mod.json", 2 * 1024 * 1024) {
+            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(ql) = v.get("quilt_loader") {
+                    if let Some(id) = ql.get("id").and_then(Value::as_str) {
+                        add(&mut mod_ids, id);
+                    }
+                    if let Some(arr) = ql.get("depends").and_then(Value::as_array) {
+                        for d in arr {
+                            if let Some(s) = d.as_str() {
                                 add(&mut depends, s);
+                            } else if d.get("optional").and_then(Value::as_bool) != Some(true) {
+                                if let Some(s) = d.get("id").and_then(Value::as_str) {
+                                    add(&mut depends, s);
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
 
-    for toml_name in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
-        if let Ok(Some(bytes)) = read_zip_entry_bytes(path, toml_name) {
-            let text = String::from_utf8_lossy(&bytes);
-            if let Some(cap) = TOML_MOD_ID_RE.captures(&text) {
-                if let Some(m) = cap.get(1) {
-                    add(&mut mod_ids, m.as_str());
-                }
-            }
-        }
-    }
-
-    for id in &mod_ids {
-        depends.remove(id);
-    }
-    for id in &provides {
-        depends.remove(id);
-    }
-    JarModMeta {
-        mod_ids: mod_ids.into_iter().collect(),
-        provides: provides.into_iter().collect(),
-        depends: depends.into_iter().collect(),
-    }
-}
-
-fn read_archive_icon_data_url(archive: &Path, kind: &str) -> Option<String> {
-    let entries = list_zip_entries(archive).ok()?;
-    let find_entry = |wanted: &str| -> Option<String> {
-        let lower = wanted.to_lowercase().replace('\\', "/");
-        entries
-            .iter()
-            .find(|e| e.to_lowercase() == lower)
-            .or_else(|| entries.iter().find(|e| e.to_lowercase().ends_with(&format!("/{lower}"))))
-            .cloned()
-    };
-    let load_img = |wanted: &str| -> Option<String> {
-        let found = find_entry(wanted)?;
-        let ext = Path::new(&found).extension()?.to_str()?;
-        let mime = mime_for_ext(ext)?;
-        let bytes = read_zip_entry_bytes(archive, &found).ok()??;
-        if bytes.len() > 2 * 1024 * 1024 {
-            return None;
-        }
-        Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
-    };
-
-    if kind == "mod" {
-        if let Some(fb) = find_entry("fabric.mod.json") {
-            if let Ok(Some(raw)) = read_zip_entry_bytes(archive, &fb) {
-                if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
-                    if let Some(icon) = v.get("icon").and_then(Value::as_str) {
-                        if let Some(url) = load_img(icon) {
-                            return Some(url);
-                        }
-                    }
-                }
-            }
-        }
         for toml_name in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
-            if let Some(t) = find_entry(toml_name) {
-                if let Ok(Some(raw)) = read_zip_entry_bytes(archive, &t) {
-                    let text = String::from_utf8_lossy(&raw);
+            if let Some(bytes) = read_archive_entry(&mut archive, toml_name, 2 * 1024 * 1024) {
+                let text = String::from_utf8_lossy(&bytes);
+                if let Some(cap) = TOML_MOD_ID_RE.captures(&text) {
+                    if let Some(m) = cap.get(1) {
+                        add(&mut mod_ids, m.as_str());
+                    }
+                }
+                if need_icon {
                     if let Some(logo) = TOML_LOGO_RE.captures(&text).and_then(|c| c.get(1)) {
-                        if let Some(url) = load_img(logo.as_str()) {
-                            return Some(url);
-                        }
+                        icon_candidates.push(logo.as_str().to_string());
                     }
                 }
             }
         }
-        for cand in ["pack.png", "icon.png", "logo.png"] {
-            if let Some(url) = load_img(cand) {
-                return Some(url);
+
+        for id in &mod_ids {
+            depends.remove(id);
+        }
+        for id in &provides {
+            depends.remove(id);
+        }
+        meta = JarModMeta {
+            mod_ids: mod_ids.into_iter().collect(),
+            provides: provides.into_iter().collect(),
+            depends: depends.into_iter().collect(),
+        };
+
+        if need_icon {
+            let names: Vec<(String, String)> = archive
+                .file_names()
+                .map(|n| (n.to_string(), n.to_lowercase().replace('\\', "/")))
+                .collect();
+            for cand in &icon_candidates {
+                if let Some(url) = load_icon_from_archive(&mut archive, &names, cand) {
+                    icon_url = Some(url);
+                    break;
+                }
+            }
+            if icon_url.is_none() {
+                for cand in ["pack.png", "icon.png", "logo.png"] {
+                    if let Some(url) = load_icon_from_archive(&mut archive, &names, cand) {
+                        icon_url = Some(url);
+                        break;
+                    }
+                }
             }
         }
-    } else if let Some(url) = load_img("pack.png") {
-        return Some(url);
+    } else if need_icon {
+        let names: Vec<(String, String)> = archive
+            .file_names()
+            .map(|n| (n.to_string(), n.to_lowercase().replace('\\', "/")))
+            .collect();
+        icon_url = load_icon_from_archive(&mut archive, &names, "pack.png");
     }
-    None
+
+    CachedArchiveInfo {
+        meta,
+        icon_checked: need_icon,
+        icon_url,
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -325,7 +406,7 @@ pub struct ContentService {
 impl ContentService {
     pub fn new(store: Arc<JsonStore>, curseforge: Arc<CurseForgeService>) -> Self {
         let client = Client::builder()
-            .user_agent("lynapp/2.0.0-beta.3")
+            .user_agent("lynapp/2.0.0-beta.4")
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| Client::new());
@@ -352,8 +433,34 @@ impl ContentService {
 
     fn list_sync(instance: &LauncherInstance) -> Vec<LocalContentItem> {
         let inst_dir = PathBuf::from(&instance.directory);
-        let mut items = Vec::new();
-        let mut seen = HashSet::new();
+
+        let mut records_map: HashMap<(String, String), &InstalledMod> =
+            HashMap::with_capacity(instance.mods.len());
+        for m in &instance.mods {
+            if let Some(fnm) = m.file_name.as_deref() {
+                let kind = m.project_type.as_deref().unwrap_or("mod").to_string();
+                records_map.entry((kind, normalize_name(fnm))).or_insert(m);
+            }
+        }
+
+        struct ScannedFile {
+            kind: &'static str,
+            file_name: String,
+            lower_base: String,
+            base: String,
+            full: PathBuf,
+            is_dir: bool,
+            enabled: bool,
+            size: u64,
+            mtime_ms: u128,
+            modified: String,
+            world: Option<String>,
+            cache_key: String,
+            has_record_icon: bool,
+        }
+
+        let mut scanned: Vec<ScannedFile> = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
 
         for kind in KIND_ORDER {
             let dir = inst_dir.join(kind_dir(kind));
@@ -361,6 +468,7 @@ impl ContentService {
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
+            let dir_str = dir.to_string_lossy().to_string();
             for entry in entries.flatten() {
                 let full = entry.path();
                 let Ok(meta) = fs::metadata(&full) else {
@@ -371,61 +479,45 @@ impl ContentService {
                     continue;
                 }
                 let file_name = entry.file_name().to_string_lossy().to_string();
-                let (base, enabled) = strip_disabled(&file_name);
-                let lower_base = base.to_lowercase();
+                let (base_ref, enabled) = strip_disabled(&file_name);
+                let lower_base = base_ref.to_lowercase();
                 if !is_dir && !lower_base.ends_with(kind_ext(kind)) {
                     continue;
                 }
-                let record = instance.mods.iter().find(|m| {
-                    m.project_type.as_deref().unwrap_or("mod") == kind
-                        && m.file_name
-                            .as_deref()
-                            .map(|f| normalize_name(f) == lower_base)
-                            .unwrap_or(false)
-                });
-                let icon_url = record
-                    .and_then(|r| r.icon_url.clone())
-                    .or_else(|| {
-                        if is_dir {
-                            fs::read(full.join("pack.png"))
-                                .ok()
-                                .map(|b| format!("data:image/png;base64,{}", STANDARD.encode(b)))
-                        } else {
-                            read_archive_icon_data_url(&full, kind)
-                        }
-                    });
+                let (size, mtime_ms) = file_meta_stamp(&meta);
                 let modified = meta
                     .modified()
                     .ok()
                     .map(|t| DateTime::<Utc>::from(t).to_rfc3339())
                     .unwrap_or_else(|| Utc::now().to_rfc3339());
-                seen.insert(format!("{kind}:{lower_base}"));
-                items.push(LocalContentItem {
-                    kind: kind.to_string(),
+                let rec = records_map.get(&(kind.to_string(), lower_base.clone()));
+                let has_record_icon = rec.and_then(|r| r.icon_url.as_ref()).is_some();
+                let cache_key = format!("{dir_str}/{lower_base}|{size}|{mtime_ms}|{kind}");
+                seen.insert((kind.to_string(), lower_base.clone()));
+                scanned.push(ScannedFile {
+                    kind,
                     file_name: file_name.clone(),
-                    display_name: record.map(|r| r.name.clone()).unwrap_or_else(|| base.to_string()),
-                    world: None,
-                    icon_url,
-                    size: entry_size(&full),
-                    modified,
+                    base: base_ref.to_string(),
+                    lower_base,
+                    full,
+                    is_dir,
                     enabled,
-                    source: match record {
-                        Some(r) if r.provider == "curseforge" => "curseforge",
-                        Some(_) => "modrinth",
-                        None => "manual",
-                    }
-                    .to_string(),
-                    duplicate_of: None,
-                    dependents: None,
+                    size,
+                    mtime_ms,
+                    modified,
+                    world: None,
+                    cache_key,
+                    has_record_icon,
                 });
             }
         }
 
-        let mut seen_world = HashSet::new();
+        let mut seen_world: HashSet<(String, String)> = HashSet::new();
         for (world, dir) in world_datapack_dirs(&inst_dir) {
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
+            let dir_str = dir.to_string_lossy().to_string();
             for entry in entries.flatten() {
                 let full = entry.path();
                 let Ok(meta) = fs::metadata(&full) else {
@@ -433,49 +525,153 @@ impl ContentService {
                 };
                 let is_dir = meta.is_dir();
                 let file_name = entry.file_name().to_string_lossy().to_string();
-                let (base, enabled) = strip_disabled(&file_name);
-                let lower_base = base.to_lowercase();
+                let (base_ref, enabled) = strip_disabled(&file_name);
+                let lower_base = base_ref.to_lowercase();
                 if !is_dir && !lower_base.ends_with(".zip") {
                     continue;
                 }
-                if !seen_world.insert(format!("{world}:{lower_base}")) {
+                if !seen_world.insert((world.clone(), lower_base.clone())) {
                     continue;
                 }
-                let record = instance.mods.iter().find(|m| {
-                    m.project_type.as_deref().unwrap_or("mod") == "datapack"
-                        && m.file_name
-                            .as_deref()
-                            .map(|f| normalize_name(f) == lower_base)
-                            .unwrap_or(false)
-                });
+                let (size, mtime_ms) = file_meta_stamp(&meta);
                 let modified = meta
                     .modified()
                     .ok()
                     .map(|t| DateTime::<Utc>::from(t).to_rfc3339())
                     .unwrap_or_else(|| Utc::now().to_rfc3339());
-                seen.insert(format!("datapack:{lower_base}"));
-                items.push(LocalContentItem {
-                    kind: "datapack".to_string(),
+                let rec = records_map.get(&("datapack".to_string(), lower_base.clone()));
+                let has_record_icon = rec.and_then(|r| r.icon_url.as_ref()).is_some();
+                let cache_key = format!("{dir_str}/{lower_base}|{size}|{mtime_ms}|datapack");
+                seen.insert(("datapack".to_string(), lower_base.clone()));
+                scanned.push(ScannedFile {
+                    kind: "datapack",
                     file_name: file_name.clone(),
-                    display_name: format!(
-                        "{} ({world})",
-                        record.map(|r| r.name.as_str()).unwrap_or(base)
-                    ),
-                    world: Some(world.clone()),
-                    icon_url: record.and_then(|r| r.icon_url.clone()),
-                    size: entry_size(&full),
-                    modified,
+                    base: base_ref.to_string(),
+                    lower_base,
+                    full,
+                    is_dir,
                     enabled,
-                    source: match record {
-                        Some(r) if r.provider == "curseforge" => "curseforge",
-                        Some(_) => "modrinth",
-                        None => "manual",
-                    }
-                    .to_string(),
-                    duplicate_of: None,
-                    dependents: None,
+                    size,
+                    mtime_ms,
+                    modified,
+                    world: Some(world.clone()),
+                    cache_key,
+                    has_record_icon,
                 });
             }
+        }
+
+        let mut cached_results: Vec<Option<CachedArchiveInfo>> = vec![None; scanned.len()];
+        let mut misses: Vec<usize> = Vec::new();
+        {
+            let cache = ARCHIVE_CACHE.lock().unwrap();
+            for (idx, sf) in scanned.iter().enumerate() {
+                if sf.is_dir {
+                    continue;
+                }
+                let need_icon = !sf.has_record_icon && sf.world.is_none();
+                if sf.kind != "mod" && !need_icon {
+                    continue;
+                }
+                if let Some(hit) = cache.get(&sf.cache_key) {
+                    if !need_icon || hit.icon_checked {
+                        cached_results[idx] = Some(hit.clone());
+                        continue;
+                    }
+                }
+                misses.push(idx);
+            }
+        }
+
+        if !misses.is_empty() {
+            let computed: Vec<(usize, String, CachedArchiveInfo)> =
+                parallel_map(&misses, 12, |&idx| {
+                    let sf = &scanned[idx];
+                    let need_icon = !sf.has_record_icon && sf.world.is_none();
+                    let info = inspect_archive(&sf.full, sf.kind, need_icon);
+                    (idx, sf.cache_key.clone(), info)
+                });
+            let mut cache = ARCHIVE_CACHE.lock().unwrap();
+            if cache.len() + computed.len() > 6000 {
+                cache.clear();
+            }
+            for (idx, key, info) in computed {
+                cache.insert(key, info.clone());
+                cached_results[idx] = Some(info);
+            }
+        }
+
+        let dir_indices: Vec<usize> = scanned
+            .iter()
+            .enumerate()
+            .filter(|(_, sf)| sf.is_dir)
+            .map(|(idx, _)| idx)
+            .collect();
+        let mut dir_extras: HashMap<usize, (u64, Option<String>)> = HashMap::new();
+        if !dir_indices.is_empty() {
+            let computed = parallel_map(&dir_indices, 8, |&idx| {
+                let sf = &scanned[idx];
+                let sz = entry_size(&sf.full);
+                let icon = if !sf.has_record_icon && sf.world.is_none() {
+                    fs::read(sf.full.join("pack.png"))
+                        .ok()
+                        .filter(|b| b.len() <= 2 * 1024 * 1024)
+                        .map(|b| format!("data:image/png;base64,{}", STANDARD.encode(b)))
+                } else {
+                    None
+                };
+                (idx, sz, icon)
+            });
+            for (idx, sz, icon) in computed {
+                dir_extras.insert(idx, (sz, icon));
+            }
+        }
+
+        let mut items: Vec<LocalContentItem> = Vec::with_capacity(scanned.len() + 8);
+        let mut mod_metas: HashMap<usize, JarModMeta> = HashMap::new();
+
+        for (idx, sf) in scanned.into_iter().enumerate() {
+            let _ = sf.mtime_ms;
+            let rec = records_map.get(&(sf.kind.to_string(), sf.lower_base.clone())).copied();
+            let (size, dir_icon) = if sf.is_dir {
+                dir_extras.remove(&idx).unwrap_or((0, None))
+            } else {
+                (sf.size, None)
+            };
+            let arch = cached_results[idx].take();
+            let arch_icon = arch.as_ref().and_then(|a| a.icon_url.clone());
+            let icon_url = rec
+                .and_then(|r| r.icon_url.clone())
+                .or(dir_icon)
+                .or(arch_icon);
+            let display_name = match &sf.world {
+                Some(w) => format!("{} ({w})", rec.map(|r| r.name.as_str()).unwrap_or(&sf.base)),
+                None => rec.map(|r| r.name.clone()).unwrap_or(sf.base),
+            };
+            let item_idx = items.len();
+            if sf.kind == "mod" {
+                if let Some(a) = arch {
+                    mod_metas.insert(item_idx, a.meta);
+                }
+            }
+            items.push(LocalContentItem {
+                kind: sf.kind.to_string(),
+                file_name: sf.file_name,
+                display_name,
+                world: sf.world,
+                icon_url,
+                size,
+                modified: sf.modified,
+                enabled: sf.enabled,
+                source: match rec {
+                    Some(r) if r.provider == "curseforge" => "curseforge",
+                    Some(_) => "modrinth",
+                    None => "manual",
+                }
+                .to_string(),
+                duplicate_of: None,
+                dependents: None,
+            });
         }
 
         for m in &instance.mods {
@@ -483,7 +679,8 @@ impl ContentService {
             let Some(fnm) = m.file_name.as_deref() else {
                 continue;
             };
-            if !KIND_ORDER.contains(&kind) || seen.contains(&format!("{kind}:{}", normalize_name(fnm)))
+            if !KIND_ORDER.contains(&kind)
+                || seen.contains(&(kind.to_string(), normalize_name(fnm)))
             {
                 continue;
             }
@@ -502,7 +699,7 @@ impl ContentService {
             });
         }
 
-        Self::annotate_relations(&inst_dir, instance, &mut items);
+        Self::annotate_relations(&records_map, &mod_metas, &mut items);
 
         items.sort_by(|a, b| {
             let ai = KIND_ORDER.iter().position(|&k| k == a.kind).unwrap_or(9);
@@ -514,8 +711,8 @@ impl ContentService {
     }
 
     fn annotate_relations(
-        inst_dir: &Path,
-        instance: &LauncherInstance,
+        records_map: &HashMap<(String, String), &InstalledMod>,
+        mod_metas: &HashMap<usize, JarModMeta>,
         items: &mut [LocalContentItem],
     ) {
         let mod_indices: Vec<usize> = items
@@ -527,85 +724,99 @@ impl ContentService {
         if mod_indices.len() < 2 {
             return;
         }
-        let mods_dir = inst_dir.join("mods");
-        let mut metas: HashMap<usize, JarModMeta> = HashMap::new();
-        let mut records: HashMap<usize, Option<&InstalledMod>> = HashMap::new();
+
+        let mut records: HashMap<usize, Option<&InstalledMod>> =
+            HashMap::with_capacity(mod_indices.len());
+        let mut by_project: HashMap<(String, String), Vec<usize>> = HashMap::new();
+        let mut by_mod_id: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut offered_to_providers: HashMap<String, Vec<usize>> = HashMap::new();
+
         for &idx in &mod_indices {
             let lower = normalize_name(&items[idx].file_name);
-            let rec = instance.mods.iter().find(|m| {
-                m.project_type.as_deref().unwrap_or("mod") == "mod"
-                    && m.file_name
-                        .as_deref()
-                        .map(|f| normalize_name(f) == lower)
-                        .unwrap_or(false)
-            });
+            let rec = records_map.get(&("mod".to_string(), lower)).copied();
             records.insert(idx, rec);
-            metas.insert(idx, read_jar_mod_meta(&mods_dir.join(&items[idx].file_name)));
-        }
 
-        for i in 0..mod_indices.len() {
-            let a = mod_indices[i];
-            if !items[a].enabled {
-                continue;
-            }
-            for j in (i + 1)..mod_indices.len() {
-                let b = mod_indices[j];
-                if !items[b].enabled {
-                    continue;
+            let meta = mod_metas.get(&idx);
+            if items[idx].enabled {
+                if let Some(r) = rec {
+                    by_project
+                        .entry((r.provider.clone(), r.project_id.clone()))
+                        .or_default()
+                        .push(idx);
                 }
-                let same_proj = match (records[&a], records[&b]) {
-                    (Some(ra), Some(rb)) => ra.provider == rb.provider && ra.project_id == rb.project_id,
-                    _ => false,
-                };
-                let same_id = match (metas[&a].mod_ids.first(), metas[&b].mod_ids.first()) {
-                    (Some(ma), Some(mb)) => ma == mb,
-                    _ => false,
-                };
-                if same_proj || same_id {
-                    let b_name = items[b].file_name.clone();
-                    let a_name = items[a].file_name.clone();
-                    if items[a].duplicate_of.is_none() {
-                        items[a].duplicate_of = Some(b_name);
-                    }
-                    if items[b].duplicate_of.is_none() {
-                        items[b].duplicate_of = Some(a_name);
-                    }
+                if let Some(primary_id) = meta.and_then(|m| m.mod_ids.first()) {
+                    by_mod_id.entry(primary_id.clone()).or_default().push(idx);
                 }
             }
-        }
 
-        for &p_idx in &mod_indices {
             let mut offered: HashSet<String> = HashSet::new();
-            for id in &metas[&p_idx].mod_ids {
-                offered.insert(id.clone());
+            if let Some(m) = meta {
+                for id in &m.mod_ids {
+                    offered.insert(id.clone());
+                }
+                for id in &m.provides {
+                    offered.insert(id.clone());
+                }
             }
-            for id in &metas[&p_idx].provides {
-                offered.insert(id.clone());
-            }
-            if let Some(rec) = records[&p_idx] {
-                if let Some(s) = &rec.slug {
+            if let Some(r) = rec {
+                if let Some(s) = &r.slug {
                     offered.insert(s.to_lowercase());
                 }
-                if rec.project_id == "P7dR8mSH" || rec.project_id == "306612" {
+                if r.project_id == "P7dR8mSH" || r.project_id == "306612" {
                     offered.insert("fabric".to_string());
                     offered.insert("fabric-api".to_string());
                 }
             }
-            if offered.is_empty() {
+            for id in offered {
+                offered_to_providers.entry(id).or_default().push(idx);
+            }
+        }
+
+        for group in by_project.values().chain(by_mod_id.values()) {
+            if group.len() < 2 {
                 continue;
             }
-            let mut dependents = Vec::new();
-            for &c_idx in &mod_indices {
-                if c_idx == p_idx || !items[c_idx].enabled {
-                    continue;
+            let first = group[0];
+            let second = group[1];
+            let first_name = items[first].file_name.clone();
+            let second_name = items[second].file_name.clone();
+            if items[first].duplicate_of.is_none() {
+                items[first].duplicate_of = Some(second_name);
+            }
+            for &other in &group[1..] {
+                if items[other].duplicate_of.is_none() {
+                    items[other].duplicate_of = Some(first_name.clone());
                 }
-                if metas[&c_idx].depends.iter().any(|d| offered.contains(d)) {
-                    let dn = items[c_idx].display_name.clone();
-                    if !dependents.contains(&dn) {
-                        dependents.push(dn);
+            }
+        }
+
+        let mut dep_map: HashMap<usize, Vec<String>> = HashMap::new();
+        for &c_idx in &mod_indices {
+            if !items[c_idx].enabled {
+                continue;
+            }
+            let Some(meta) = mod_metas.get(&c_idx) else {
+                continue;
+            };
+            if meta.depends.is_empty() {
+                continue;
+            }
+            let dn = items[c_idx].display_name.clone();
+            let mut visited_providers: HashSet<usize> = HashSet::new();
+            for dep_id in &meta.depends {
+                if let Some(providers) = offered_to_providers.get(dep_id) {
+                    for &p_idx in providers {
+                        if p_idx != c_idx && visited_providers.insert(p_idx) {
+                            let list = dep_map.entry(p_idx).or_default();
+                            if !list.contains(&dn) {
+                                list.push(dn.clone());
+                            }
+                        }
                     }
                 }
             }
+        }
+        for (p_idx, dependents) in dep_map {
             if !dependents.is_empty() {
                 items[p_idx].dependents = Some(dependents);
             }
@@ -679,26 +890,41 @@ impl ContentService {
             .cloned()
             .ok_or_else(|| tr("Instance not found", "Инстанция не найдена").to_string())?;
         let inst_dir = PathBuf::from(&instance.directory);
-        let Some((found_kind, dir, actual_name)) = Self::find_entry(&inst_dir, file_name, kind, world)? else {
-            return Err(tr_string(
-                format!("File not found: {file_name}"),
-                format!("Файл не найден: {file_name}"),
-            ));
-        };
-        let (base, enabled) = strip_disabled(&actual_name);
-        let next_name = if enabled {
-            format!("{actual_name}{DISABLED_SUFFIX}")
-        } else {
-            base.to_string()
-        };
-        let dest = dir.join(&next_name);
-        if dest.exists() {
-            return Err(tr_string(
-                format!("Cannot toggle {actual_name}: {next_name} already exists"),
-                format!("Не удалось переключить {actual_name}: {next_name} уже существует"),
-            ));
-        }
-        fs::rename(dir.join(&actual_name), &dest).map_err(|e| e.to_string())?;
+        let file_name_owned = file_name.to_string();
+        let kind_owned = kind.map(str::to_string);
+        let world_owned = world.map(str::to_string);
+
+        let (found_kind, actual_name, next_name) = tokio::task::spawn_blocking(move || {
+            let Some((found_kind, dir, actual_name)) = Self::find_entry(
+                &inst_dir,
+                &file_name_owned,
+                kind_owned.as_deref(),
+                world_owned.as_deref(),
+            )?
+            else {
+                return Err(tr_string(
+                    format!("File not found: {file_name_owned}"),
+                    format!("Файл не найден: {file_name_owned}"),
+                ));
+            };
+            let (base, enabled) = strip_disabled(&actual_name);
+            let next_name = if enabled {
+                format!("{actual_name}{DISABLED_SUFFIX}")
+            } else {
+                base.to_string()
+            };
+            let dest = dir.join(&next_name);
+            if dest.exists() {
+                return Err(tr_string(
+                    format!("Cannot toggle {actual_name}: {next_name} already exists"),
+                    format!("Не удалось переключить {actual_name}: {next_name} уже существует"),
+                ));
+            }
+            fs::rename(dir.join(&actual_name), &dest).map_err(|e| e.to_string())?;
+            Ok((found_kind, actual_name, next_name))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
 
         let norm = normalize_name(&actual_name);
         let id_owned = instance_id.to_string();
@@ -724,8 +950,14 @@ impl ContentService {
                 Ok(target.clone())
             })
             .await?;
-        write_content_manifest(&PathBuf::from(&updated.directory), &updated.mods);
-        self.list(instance_id).await
+        let manifest_inst = updated.clone();
+        let list = tokio::task::spawn_blocking(move || {
+            write_content_manifest(&PathBuf::from(&manifest_inst.directory), &manifest_inst.mods);
+            Self::list_sync(&manifest_inst)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(list)
     }
 
     pub async fn remove(
@@ -743,19 +975,35 @@ impl ContentService {
             .cloned()
             .ok_or_else(|| tr("Instance not found", "Инстанция не найдена").to_string())?;
         let inst_dir = PathBuf::from(&instance.directory);
-        let loc = Self::find_entry(&inst_dir, file_name, kind, world)?;
+        let file_name_owned = file_name.to_string();
+        let kind_owned = kind.map(str::to_string);
+        let world_owned = world.map(str::to_string);
 
-        if let Some((found_kind, dir, actual_name)) = loc {
-            let full = dir.join(&actual_name);
-            if full.is_dir() {
-                let _ = fs::remove_dir_all(&full);
-            } else {
-                let _ = fs::remove_file(&full);
+        let loc = tokio::task::spawn_blocking(move || -> Result<Option<(String, String)>, String> {
+            let loc = Self::find_entry(
+                &inst_dir,
+                &file_name_owned,
+                kind_owned.as_deref(),
+                world_owned.as_deref(),
+            )?;
+            if let Some((found_kind, dir, actual_name)) = loc {
+                let full = dir.join(&actual_name);
+                if full.is_dir() {
+                    let _ = fs::remove_dir_all(&full);
+                } else {
+                    let _ = fs::remove_file(&full);
+                }
+                return Ok(Some((found_kind, actual_name)));
             }
+            Ok(None)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        let id_owned = instance_id.to_string();
+        let updated = if let Some((found_kind, actual_name)) = loc {
             let norm = normalize_name(&actual_name);
-            let id_owned = instance_id.to_string();
-            let updated = self
-                .store
+            self.store
                 .update(|d| {
                     let target = d
                         .instances
@@ -772,40 +1020,43 @@ impl ContentService {
                     target.updated_at = Utc::now().to_rfc3339();
                     Ok(target.clone())
                 })
-                .await?;
-            write_content_manifest(&PathBuf::from(&updated.directory), &updated.mods);
-            return self.list(instance_id).await;
-        }
+                .await?
+        } else {
+            let norm = normalize_name(file_name);
+            let kind_filter = kind.map(str::to_string);
+            self.store
+                .update(|d| {
+                    let target = d
+                        .instances
+                        .iter_mut()
+                        .find(|i| i.id == id_owned)
+                        .ok_or_else(|| tr("Instance not found", "Инстанция не найдена").to_string())?;
+                    target.mods.retain(|m| {
+                        let matches_file = m
+                            .file_name
+                            .as_deref()
+                            .map(|f| normalize_name(f) == norm)
+                            .unwrap_or(false);
+                        let matches_kind = kind_filter
+                            .as_deref()
+                            .map(|k| m.project_type.as_deref().unwrap_or("mod") == k)
+                            .unwrap_or(true);
+                        !(matches_file && matches_kind)
+                    });
+                    target.updated_at = Utc::now().to_rfc3339();
+                    Ok(target.clone())
+                })
+                .await?
+        };
 
-        let norm = normalize_name(file_name);
-        let id_owned = instance_id.to_string();
-        let kind_owned = kind.map(str::to_string);
-        let updated = self
-            .store
-            .update(|d| {
-                let target = d
-                    .instances
-                    .iter_mut()
-                    .find(|i| i.id == id_owned)
-                    .ok_or_else(|| tr("Instance not found", "Инстанция не найдена").to_string())?;
-                target.mods.retain(|m| {
-                    let matches_file = m
-                        .file_name
-                        .as_deref()
-                        .map(|f| normalize_name(f) == norm)
-                        .unwrap_or(false);
-                    let matches_kind = kind_owned
-                        .as_deref()
-                        .map(|k| m.project_type.as_deref().unwrap_or("mod") == k)
-                        .unwrap_or(true);
-                    !(matches_file && matches_kind)
-                });
-                target.updated_at = Utc::now().to_rfc3339();
-                Ok(target.clone())
-            })
-            .await?;
-        write_content_manifest(&PathBuf::from(&updated.directory), &updated.mods);
-        self.list(instance_id).await
+        let manifest_inst = updated.clone();
+        let list = tokio::task::spawn_blocking(move || {
+            write_content_manifest(&PathBuf::from(&manifest_inst.directory), &manifest_inst.mods);
+            Self::list_sync(&manifest_inst)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(list)
     }
 
     pub async fn import_files(
@@ -821,113 +1072,117 @@ impl ContentService {
             .cloned()
             .ok_or_else(|| tr("Instance not found", "Инстанция не найдена").to_string())?;
         let inst_dir = PathBuf::from(&instance.directory);
+        let paths_owned = paths.to_vec();
 
-        let mut added = Vec::new();
-        let mut skipped = Vec::new();
-        for src_str in paths {
-            let src = PathBuf::from(src_str);
-            let name = src
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| src_str.clone());
-            let Ok(meta) = fs::metadata(&src) else {
-                skipped.push(ContentImportSkipped {
-                    file_name: name,
-                    reason: "failed".to_string(),
-                });
-                continue;
-            };
-            let base_lower = normalize_name(&name);
-            let kind = if meta.is_dir() {
-                let entries: Vec<String> = fs::read_dir(&src)
-                    .ok()
-                    .map(|rd| {
-                        rd.flatten()
-                            .map(|e| {
-                                let n = e.file_name().to_string_lossy().to_string();
-                                if e.path().is_dir() {
-                                    format!("{n}/")
-                                } else {
-                                    n
-                                }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                classify_entries(&entries)
-            } else if base_lower.ends_with(".jar") {
-                Some("mod")
-            } else if base_lower.ends_with(".zip") {
-                let entries = list_zip_entries(&src).unwrap_or_default();
-                classify_entries(&entries)
-            } else {
-                skipped.push(ContentImportSkipped {
-                    file_name: name,
-                    reason: "unsupported".to_string(),
-                });
-                continue;
-            };
-
-            let Some(kind) = kind else {
-                skipped.push(ContentImportSkipped {
-                    file_name: name,
-                    reason: "unknown".to_string(),
-                });
-                continue;
-            };
-
-            let mut destinations = if kind == "datapack" {
-                world_datapack_dirs(&inst_dir)
-                    .into_iter()
-                    .map(|(_, d)| d)
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            if destinations.is_empty() {
-                destinations.push(inst_dir.join(kind_dir(kind)));
-            }
-            let (base, _) = strip_disabled(&name);
-            if destinations
-                .iter()
-                .any(|d| d.join(base).exists() || d.join(format!("{base}{DISABLED_SUFFIX}")).exists())
-            {
-                skipped.push(ContentImportSkipped {
-                    file_name: name,
-                    reason: "exists".to_string(),
-                });
-                continue;
-            }
-            let mut ok = true;
-            for d in &destinations {
-                if fs::create_dir_all(d).is_err() {
-                    ok = false;
-                    break;
-                }
-                let target = d.join(&name);
-                let copy_res = if meta.is_dir() {
-                    copy_dir_simple(&src, &target)
-                } else {
-                    fs::copy(&src, &target).map(|_| ()).map_err(|e| e.to_string())
+        tokio::task::spawn_blocking(move || {
+            let mut added = Vec::new();
+            let mut skipped = Vec::new();
+            for src_str in paths_owned {
+                let src = PathBuf::from(&src_str);
+                let name = src
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| src_str.clone());
+                let Ok(meta) = fs::metadata(&src) else {
+                    skipped.push(ContentImportSkipped {
+                        file_name: name,
+                        reason: "failed".to_string(),
+                    });
+                    continue;
                 };
-                if copy_res.is_err() {
-                    ok = false;
-                    break;
+                let base_lower = normalize_name(&name);
+                let kind = if meta.is_dir() {
+                    let entries: Vec<String> = fs::read_dir(&src)
+                        .ok()
+                        .map(|rd| {
+                            rd.flatten()
+                                .map(|e| {
+                                    let n = e.file_name().to_string_lossy().to_string();
+                                    if e.path().is_dir() {
+                                        format!("{n}/")
+                                    } else {
+                                        n
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    classify_entries(&entries)
+                } else if base_lower.ends_with(".jar") {
+                    Some("mod")
+                } else if base_lower.ends_with(".zip") {
+                    let entries = list_zip_entries(&src).unwrap_or_default();
+                    classify_entries(&entries)
+                } else {
+                    skipped.push(ContentImportSkipped {
+                        file_name: name,
+                        reason: "unsupported".to_string(),
+                    });
+                    continue;
+                };
+
+                let Some(kind) = kind else {
+                    skipped.push(ContentImportSkipped {
+                        file_name: name,
+                        reason: "unknown".to_string(),
+                    });
+                    continue;
+                };
+
+                let mut destinations = if kind == "datapack" {
+                    world_datapack_dirs(&inst_dir)
+                        .into_iter()
+                        .map(|(_, d)| d)
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                if destinations.is_empty() {
+                    destinations.push(inst_dir.join(kind_dir(kind)));
+                }
+                let (base, _) = strip_disabled(&name);
+                if destinations.iter().any(|d| {
+                    d.join(base).exists() || d.join(format!("{base}{DISABLED_SUFFIX}")).exists()
+                }) {
+                    skipped.push(ContentImportSkipped {
+                        file_name: name,
+                        reason: "exists".to_string(),
+                    });
+                    continue;
+                }
+                let mut ok = true;
+                for d in &destinations {
+                    if fs::create_dir_all(d).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    let target = d.join(&name);
+                    let copy_res = if meta.is_dir() {
+                        copy_dir_simple(&src, &target)
+                    } else {
+                        fs::copy(&src, &target).map(|_| ()).map_err(|e| e.to_string())
+                    };
+                    if copy_res.is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    added.push(ContentImportAdded {
+                        file_name: name,
+                        kind: kind.to_string(),
+                    });
+                } else {
+                    skipped.push(ContentImportSkipped {
+                        file_name: name,
+                        reason: "failed".to_string(),
+                    });
                 }
             }
-            if ok {
-                added.push(ContentImportAdded {
-                    file_name: name,
-                    kind: kind.to_string(),
-                });
-            } else {
-                skipped.push(ContentImportSkipped {
-                    file_name: name,
-                    reason: "failed".to_string(),
-                });
-            }
-        }
-        Ok(ContentImportResult { added, skipped })
+            ContentImportResult { added, skipped }
+        })
+        .await
+        .map_err(|e| e.to_string())
     }
 
     pub async fn detect_from_modrinth(&self, instance_id: &str) -> Result<LauncherInstance, String> {
@@ -940,22 +1195,8 @@ impl ContentService {
             .ok_or_else(|| tr("Instance not found", "Инстанция не найдена").to_string())?;
         let inst_dir = PathBuf::from(&instance.directory);
         let cache_path = inst_dir.join(".launcher").join("hash-cache.json");
-        let mut cache: HashMap<String, HashCacheEntry> = fs::read_to_string(&cache_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-
-        let known: HashSet<String> = instance
-            .mods
-            .iter()
-            .filter_map(|m| {
-                Some(format!(
-                    "{}:{}",
-                    m.project_type.as_deref().unwrap_or("mod"),
-                    normalize_name(m.file_name.as_deref()?)
-                ))
-            })
-            .collect();
+        let now_ms = Utc::now().timestamp_millis();
+        let can_cf = curseforge_available();
 
         struct Unlinked {
             kind: String,
@@ -965,72 +1206,112 @@ impl ContentService {
             sha1: String,
         }
 
-        let now_ms = Utc::now().timestamp_millis();
-        let can_cf = curseforge_available();
-        let mut to_lookup = Vec::new();
-        let mut seen_unlinked = HashSet::new();
-        let wdirs: Vec<PathBuf> = world_datapack_dirs(&inst_dir)
-            .into_iter()
-            .map(|(_, d)| d)
-            .collect();
+        let scan_inst = instance.clone();
+        let scan_dir = inst_dir.clone();
+        let scan_cache_path = cache_path.clone();
 
-        for kind in KIND_ORDER {
-            let mut dirs = vec![inst_dir.join(kind_dir(kind))];
-            if kind == "datapack" {
-                dirs.extend(wdirs.clone());
+        let (mut cache, to_lookup) = tokio::task::spawn_blocking(move || {
+            let cache: HashMap<String, HashCacheEntry> = fs::read_to_string(&scan_cache_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+
+            let known: HashSet<String> = scan_inst
+                .mods
+                .iter()
+                .filter_map(|m| {
+                    Some(format!(
+                        "{}:{}",
+                        m.project_type.as_deref().unwrap_or("mod"),
+                        normalize_name(m.file_name.as_deref()?)
+                    ))
+                })
+                .collect();
+
+            struct PendingHash {
+                kind: String,
+                file_name: String,
+                full_path: PathBuf,
+                cache_key: String,
+                cached_sha1: Option<String>,
             }
-            for dir in dirs {
-                let Ok(entries) = fs::read_dir(&dir) else {
-                    continue;
-                };
-                for entry in entries.flatten() {
-                    let full = entry.path();
-                    if !full.is_file() {
-                        continue;
-                    }
-                    let fnm = entry.file_name().to_string_lossy().to_string();
-                    let lower_base = normalize_name(&fnm);
-                    if !lower_base.ends_with(kind_ext(kind)) {
-                        continue;
-                    }
-                    let k = format!("{kind}:{lower_base}");
-                    if known.contains(&k) || !seen_unlinked.insert(k) {
-                        continue;
-                    }
-                    let Ok(meta) = fs::metadata(&full) else {
+
+            let mut pending = Vec::new();
+            let mut seen_unlinked = HashSet::new();
+            let wdirs: Vec<PathBuf> = world_datapack_dirs(&scan_dir)
+                .into_iter()
+                .map(|(_, d)| d)
+                .collect();
+
+            for kind in KIND_ORDER {
+                let mut dirs = vec![scan_dir.join(kind_dir(kind))];
+                if kind == "datapack" {
+                    dirs.extend(wdirs.clone());
+                }
+                for dir in dirs {
+                    let Ok(entries) = fs::read_dir(&dir) else {
                         continue;
                     };
-                    let mtime = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0);
-                    let ckey = format!("{kind}/{lower_base}|{}|{mtime}", meta.len());
-                    if let Some(c) = cache.get(&ckey) {
-                        if c.project_id.is_none()
-                            && (!can_cf || c.cf_checked)
-                            && now_ms - c.checked_at < 3 * 24 * 60 * 60 * 1000
-                        {
+                    for entry in entries.flatten() {
+                        let full = entry.path();
+                        let Ok(meta) = fs::metadata(&full) else {
+                            continue;
+                        };
+                        if !meta.is_file() {
                             continue;
                         }
-                    }
-                    let sha1 = cache
-                        .get(&ckey)
-                        .map(|c| c.sha1.clone())
-                        .or_else(|| sha1_cached(&full).ok());
-                    if let Some(sha1) = sha1 {
-                        to_lookup.push(Unlinked {
+                        let fnm = entry.file_name().to_string_lossy().to_string();
+                        let lower_base = normalize_name(&fnm);
+                        if !lower_base.ends_with(kind_ext(kind)) {
+                            continue;
+                        }
+                        let k = format!("{kind}:{lower_base}");
+                        if known.contains(&k) || !seen_unlinked.insert(k) {
+                            continue;
+                        }
+                        let (len, mtime) = file_meta_stamp(&meta);
+                        let ckey = format!("{kind}/{lower_base}|{len}|{mtime}");
+                        if let Some(c) = cache.get(&ckey) {
+                            if c.project_id.is_none()
+                                && (!can_cf || c.cf_checked)
+                                && now_ms - c.checked_at < 3 * 24 * 60 * 60 * 1000
+                            {
+                                continue;
+                            }
+                        }
+                        pending.push(PendingHash {
                             kind: kind.to_string(),
                             file_name: fnm,
                             full_path: full,
+                            cached_sha1: cache.get(&ckey).map(|c| c.sha1.clone()),
                             cache_key: ckey,
-                            sha1,
                         });
                     }
                 }
             }
-        }
+
+            let to_lookup: Vec<Unlinked> = parallel_map(&pending, 12, |p| {
+                let sha1 = p
+                    .cached_sha1
+                    .clone()
+                    .or_else(|| sha1_cached(&p.full_path).ok())?;
+                Some(Unlinked {
+                    kind: p.kind.clone(),
+                    file_name: p.file_name.clone(),
+                    full_path: p.full_path.clone(),
+                    cache_key: p.cache_key.clone(),
+                    sha1,
+                })
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+
+            (cache, to_lookup)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
         if to_lookup.is_empty() {
             return Ok(instance);
         }
@@ -1041,16 +1322,31 @@ impl ContentService {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let versions: HashMap<String, Value> = match self
-            .client
-            .post("https://api.modrinth.com/v2/version_files")
-            .json(&json!({ "hashes": hashes, "algorithm": "sha1" }))
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
-            _ => HashMap::new(),
-        };
+
+        let version_futs: Vec<_> = hashes
+            .chunks(250)
+            .map(|chunk| {
+                let client = self.client.clone();
+                let batch = chunk.to_vec();
+                async move {
+                    match client
+                        .post("https://api.modrinth.com/v2/version_files")
+                        .json(&json!({ "hashes": batch, "algorithm": "sha1" }))
+                        .send()
+                        .await
+                    {
+                        Ok(r) if r.status().is_success() => {
+                            r.json::<HashMap<String, Value>>().await.unwrap_or_default()
+                        }
+                        _ => HashMap::new(),
+                    }
+                }
+            })
+            .collect();
+        let mut versions: HashMap<String, Value> = HashMap::new();
+        for part in join_all(version_futs).await {
+            versions.extend(part);
+        }
 
         let proj_ids: Vec<String> = versions
             .values()
@@ -1058,23 +1354,34 @@ impl ContentService {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let mut projects: HashMap<String, Value> = HashMap::new();
-        for chunk in proj_ids.chunks(60) {
-            if let Ok(ids_json) = serde_json::to_string(chunk) {
-                if let Ok(r) = self
-                    .client
-                    .get("https://api.modrinth.com/v2/projects")
-                    .query(&[("ids", &ids_json)])
-                    .send()
-                    .await
-                {
-                    if let Ok(list) = r.json::<Vec<Value>>().await {
-                        for p in list {
-                            if let Some(id) = p.get("id").and_then(Value::as_str) {
-                                projects.insert(id.to_string(), p);
-                            }
-                        }
+        let proj_futs: Vec<_> = proj_ids
+            .chunks(60)
+            .map(|chunk| {
+                let client = self.client.clone();
+                let ids_json = serde_json::to_string(chunk).unwrap_or_default();
+                async move {
+                    if ids_json.is_empty() {
+                        return Vec::new();
                     }
+                    match client
+                        .get("https://api.modrinth.com/v2/projects")
+                        .query(&[("ids", &ids_json)])
+                        .send()
+                        .await
+                    {
+                        Ok(r) if r.status().is_success() => {
+                            r.json::<Vec<Value>>().await.unwrap_or_default()
+                        }
+                        _ => Vec::new(),
+                    }
+                }
+            })
+            .collect();
+        let mut projects: HashMap<String, Value> = HashMap::new();
+        for list in join_all(proj_futs).await {
+            for p in list {
+                if let Some(id) = p.get("id").and_then(Value::as_str) {
+                    projects.insert(id.to_string(), p);
                 }
             }
         }
@@ -1135,14 +1442,24 @@ impl ContentService {
         }
 
         if !unmatched_idx.is_empty() && can_cf {
-            let mut fps = HashMap::new();
-            for &idx in &unmatched_idx {
-                if let Ok(fp) = cf_fingerprint_cached(&to_lookup[idx].full_path) {
-                    if fp > 0 {
-                        fps.insert(idx, fp);
-                    }
-                }
-            }
+            let paths_for_fp: Vec<(usize, PathBuf)> = unmatched_idx
+                .iter()
+                .map(|&idx| (idx, to_lookup[idx].full_path.clone()))
+                .collect();
+            let fps: HashMap<usize, u32> = tokio::task::spawn_blocking(move || {
+                parallel_map(&paths_for_fp, 12, |(idx, p)| {
+                    cf_fingerprint_cached(p)
+                        .ok()
+                        .filter(|&fp| fp > 0)
+                        .map(|fp| (*idx, fp))
+                })
+                .into_iter()
+                .flatten()
+                .collect()
+            })
+            .await
+            .unwrap_or_default();
+
             let fp_list: Vec<u32> = fps.values().copied().collect();
             let cf_matches = self.curseforge.match_fingerprints(&fp_list).await;
             let mod_ids: Vec<u64> = cf_matches.values().map(|m| m.id).collect();
@@ -1202,12 +1519,18 @@ impl ContentService {
             }
         }
 
-        if let Some(p) = cache_path.parent() {
-            let _ = fs::create_dir_all(p);
-        }
-        if let Ok(text) = serde_json::to_string(&cache) {
-            let _ = fs::write(&cache_path, text);
-        }
+        let cache_to_save = cache;
+        let save_path = cache_path;
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(p) = save_path.parent() {
+                let _ = fs::create_dir_all(p);
+            }
+            if let Ok(text) = serde_json::to_string(&cache_to_save) {
+                let _ = fs::write(&save_path, text);
+            }
+        })
+        .await;
+
         if matched.is_empty() {
             return Ok(instance);
         }
@@ -1222,11 +1545,20 @@ impl ContentService {
                     .find(|i| i.id == id_owned)
                     .ok_or_else(|| tr("Instance not found", "Инстанция не найдена").to_string())?;
                 let now = Utc::now().to_rfc3339();
+                let inst_root = PathBuf::from(&target.directory);
                 for item in matched {
+                    let dir = inst_root.join(kind_dir(&item.kind));
                     if let Some(existing) = target.mods.iter_mut().find(|m| {
                         m.provider == item.provider
                             && m.project_id == item.project_id
                             && m.project_type.as_deref().unwrap_or("mod") == item.kind
+                            && match m.file_name.as_deref() {
+                                None => true,
+                                Some(old) => {
+                                    normalize_name(old) == normalize_name(&item.file_name)
+                                        || !dir.join(old).exists()
+                                }
+                            }
                     }) {
                         existing.file_name = Some(item.file_name);
                         existing.version_id = Some(item.version_id);
@@ -1250,7 +1582,12 @@ impl ContentService {
                 Ok(target.clone())
             })
             .await?;
-        write_content_manifest(&PathBuf::from(&updated.directory), &updated.mods);
+        let manifest_dir = PathBuf::from(&updated.directory);
+        let manifest_mods = updated.mods.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            write_content_manifest(&manifest_dir, &manifest_mods);
+        })
+        .await;
         Ok(updated)
     }
 
@@ -1267,30 +1604,37 @@ impl ContentService {
             let Ok(entries) = fs::read_dir(&dir) else {
                 return Vec::new();
             };
-            let mut out = Vec::new();
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if !p.is_file() {
-                    continue;
-                }
-                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-                let Some(mime) = mime_for_ext(ext) else {
-                    continue;
+            let candidates: Vec<(PathBuf, String, &'static str)> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let p = entry.path();
+                    if !p.is_file() {
+                        return None;
+                    }
+                    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    let mime = mime_for_ext(ext)?;
+                    Some((p, entry.file_name().to_string_lossy().to_string(), mime))
+                })
+                .collect();
+            let mut out: Vec<ScreenshotInfo> = parallel_map(&candidates, 8, |(p, name, mime)| {
+                let (Ok(meta), Ok(bytes)) = (fs::metadata(p), fs::read(p)) else {
+                    return None;
                 };
-                if let (Ok(meta), Ok(bytes)) = (fs::metadata(&p), fs::read(&p)) {
-                    let modified = meta
-                        .modified()
-                        .ok()
-                        .map(|t| DateTime::<Utc>::from(t).to_rfc3339())
-                        .unwrap_or_else(|| Utc::now().to_rfc3339());
-                    out.push(ScreenshotInfo {
-                        file_name: entry.file_name().to_string_lossy().to_string(),
-                        size: meta.len(),
-                        modified,
-                        data_url: format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
-                    });
-                }
-            }
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .map(|t| DateTime::<Utc>::from(t).to_rfc3339())
+                    .unwrap_or_else(|| Utc::now().to_rfc3339());
+                Some(ScreenshotInfo {
+                    file_name: name.clone(),
+                    size: meta.len(),
+                    modified,
+                    data_url: format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
+                })
+            })
+            .into_iter()
+            .flatten()
+            .collect();
             out.sort_by(|a, b| b.modified.cmp(&a.modified));
             out
         })
@@ -1343,7 +1687,7 @@ impl ContentService {
             .cloned()
             .ok_or_else(|| tr("Instance not found", "Инстанция не найдена").to_string())?;
         let path = PathBuf::from(&inst.directory).join("screenshots").join(file_name);
-        let _ = fs::remove_file(&path);
+        let _ = tokio::task::spawn_blocking(move || fs::remove_file(&path)).await;
         self.list_screenshots(instance_id).await
     }
 }
@@ -1353,6 +1697,9 @@ fn copy_dir_simple(src: &Path, dst: &Path) -> Result<(), String> {
     for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let ty = entry.file_type().map_err(|e| e.to_string())?;
+        if ty.is_symlink() {
+            continue;
+        }
         if ty.is_dir() {
             copy_dir_simple(&entry.path(), &dst.join(entry.file_name()))?;
         } else {

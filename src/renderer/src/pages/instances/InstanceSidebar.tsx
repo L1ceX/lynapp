@@ -1,23 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Archive, Box, Boxes, ChevronRight, GripHorizontal, Pin, PinOff, Play, Plus, Search, Square, X } from "lucide-react";
+import { Archive, Box, Boxes, ChevronRight, GripHorizontal, Play, Plus, Search, Square, X } from "lucide-react";
 import { Dropdown } from "../../components/Dropdown";
 import { loaders, NONE_OPTION } from "../../constants";
 import { useApp } from "../../state/context";
 
-interface InstanceSidebarProps {
-  drawerMode?: boolean;
-  open?: boolean;
-  pinned?: boolean;
-  onTogglePin?: () => void;
-  onHoverEnter?: () => void;
-  onHoverLeave?: () => void;
-  onFocusChange?: (focused: boolean) => void;
-}
-
-export function InstanceSidebar({ drawerMode = false, open = true, pinned = true, onTogglePin, onHoverEnter, onHoverLeave, onFocusChange }: InstanceSidebarProps) {
+export function InstanceSidebar() {
   const { layoutEditing, startDock, startSidebarResize, dockDrag, bootstrap, busy, createForm, createInstance, createLoaders, creating, dragZone, gameVersions, launchingIds, launchInstanceById, loadersForVersion, mrpackProgress, openImportModal, pickLoaderOption, pickVersionOption, runningIds, selected, setCreateForm, setSelectedId, stopInstanceById, t, versionsForLoader } = useApp();
   const [query, setQuery] = useState("");
-  const asideRef = useRef<HTMLElement | null>(null);
   const activeRef = useRef<HTMLDivElement | null>(null);
   const filtered = useMemo(() => {
     const clean = query.trim().toLowerCase();
@@ -31,49 +20,18 @@ export function InstanceSidebar({ drawerMode = false, open = true, pinned = true
 
   const classes = [
     "instance-sidebar",
-    drawerMode ? "drawer" : "",
-    drawerMode && open ? "drawer-open" : "",
-    drawerMode && !open ? "drawer-closed" : "",
     dragZone === "sidebar" ? "drop-zone" : "",
     dockDrag?.kind === "sidebar" ? "docking" : ""
   ].filter(Boolean).join(" ");
 
   return (
-    <aside
-      ref={asideRef}
-      className={classes}
-      aria-hidden={drawerMode && !open}
-      onMouseEnter={onHoverEnter}
-      onMouseLeave={onHoverLeave}
-      onFocusCapture={(event) => {
-        const target = event.target as HTMLElement | null;
-        if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
-          onFocusChange?.(true);
-        }
-      }}
-      onBlurCapture={(event) => {
-        const next = event.relatedTarget as HTMLElement | null;
-        const stillInField = Boolean(next && asideRef.current?.contains(next) && (next.tagName === "INPUT" || next.tagName === "TEXTAREA" || next.tagName === "SELECT" || next.isContentEditable));
-        if (!stillInField) onFocusChange?.(false);
-      }}
-    >
+    <aside className={classes}>
       {layoutEditing ? <><button type="button" className="dock-handle sidebar-dock-handle" onPointerDown={(event) => startDock("sidebar", event)} title={t("Drag the list to the left or right side", "Перетащите список влево или вправо")} aria-label={t("Move the instance list", "Переместить список инстанций")}><GripHorizontal size={16} /></button><div className="sidebar-resizer" onPointerDown={startSidebarResize} title={t("Drag to change the width", "Потяните, чтобы изменить ширину")} /></> : null}
       {dragZone === "sidebar" ? <div className="zone-hint"><Archive size={26} /><strong>{t("Drop a modpack (.mrpack or .zip)", "Отпустите сборку (.mrpack или .zip)")}</strong><span>{t("A new instance will be created from it", "Из него будет создана новая инстанция")}</span></div> : null}
       <div className="sidebar-heading">
         <div><span className="eyebrow">{t("Library", "Библиотека")}</span><h1>{t("Instances", "Инстанции")}</h1></div>
         <div className="sidebar-heading-actions">
           <span className="count-badge">{bootstrap.instances.length}</span>
-          {onTogglePin && !layoutEditing ? (
-            <button
-              type="button"
-              className={pinned ? "sidebar-pin-btn active" : "sidebar-pin-btn"}
-              onClick={onTogglePin}
-              title={pinned ? t("Auto-hide drawer", "Автоскрытие шторки") : t("Pin drawer open", "Закрепить шторку")}
-              aria-label={pinned ? t("Auto-hide drawer", "Автоскрытие шторки") : t("Pin drawer open", "Закрепить шторку")}
-            >
-              {pinned ? <Pin size={14} /> : <PinOff size={14} />}
-            </button>
-          ) : null}
         </div>
       </div>
       {bootstrap.instances.length >= 4 ? <div className="sidebar-search"><Search size={14} /><input data-quick-search="sidebar" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("Filter instances...", "Поиск инстанций...")} aria-label={t("Filter instances", "Поиск инстанций")} />{query ? <button type="button" className="sidebar-search-clear" onClick={() => setQuery("")} aria-label={t("Clear search", "Очистить поиск")}><X size={13} /></button> : null}</div> : null}

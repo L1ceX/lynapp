@@ -1,6 +1,6 @@
 use crate::i18n::{tr, tr_string};
 use crate::paths::get_launcher_root;
-use crate::services::hashes::{cf_fingerprint_cached, write_content_manifest};
+use crate::services::hashes::{cf_fingerprint_cached, parallel_map, write_content_manifest};
 use crate::services::mods::{sanitize_file_part, target_directories};
 use crate::store::JsonStore;
 use crate::types::{
@@ -10,7 +10,8 @@ use crate::types::{
     PrepareModInstallPayload,
 };
 use chrono::Utc;
-use futures_util::StreamExt;
+use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::Client;
@@ -26,7 +27,7 @@ use uuid::Uuid;
 
 const API: &str = "https://api.curseforge.com/v1";
 const MINECRAFT_GAME_ID: u32 = 432;
-const USER_AGENT: &str = "lynapp/2.0.0-beta.3";
+const USER_AGENT: &str = "lynapp/2.0.0-beta.4";
 
 static AUX_JAR_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:^|[-_.+])(sources|javadoc|dev|deobf|preshadow)\.jar$").unwrap()
@@ -157,6 +158,7 @@ pub struct CfScreenshot {
 #[serde(rename_all = "camelCase")]
 pub struct CfFileIndex {
     pub game_version: Option<String>,
+    pub file_id: Option<u64>,
     pub mod_loader: Option<u32>,
 }
 
@@ -1153,20 +1155,31 @@ impl CurseForgeService {
             }
         }
         let mut by_id: HashMap<u64, CfFile> = HashMap::new();
-        let recent = self.fetch_file_pages(mod_id, None, 1).await?;
-        let recent_count = recent.len();
-        for f in recent {
-            by_id.insert(f.id, f);
-        }
         if let Some(gv) = game_version.filter(|v| !v.is_empty() && *v != "*") {
-            let extra = self.fetch_file_pages(mod_id, Some(gv), 4).await.unwrap_or_default();
-            for f in extra {
+            let (recent_res, extra_res) = tokio::join!(
+                self.fetch_file_pages(mod_id, None, 1),
+                self.fetch_file_pages(mod_id, Some(gv), 4)
+            );
+            let recent = recent_res?;
+            for f in recent {
                 by_id.insert(f.id, f);
             }
-        } else if recent_count >= 50 {
-            let more = self.fetch_file_pages(mod_id, None, 4).await.unwrap_or_default();
-            for f in more {
+            if let Ok(extra) = extra_res {
+                for f in extra {
+                    by_id.insert(f.id, f);
+                }
+            }
+        } else {
+            let recent = self.fetch_file_pages(mod_id, None, 1).await?;
+            let recent_count = recent.len();
+            for f in recent {
                 by_id.insert(f.id, f);
+            }
+            if recent_count >= 50 {
+                let more = self.fetch_file_pages(mod_id, None, 4).await.unwrap_or_default();
+                for f in more {
+                    by_id.insert(f.id, f);
+                }
             }
         }
         let mut files: Vec<CfFile> = by_id.into_values().collect();
@@ -1266,13 +1279,55 @@ impl CurseForgeService {
             #[serde(default)]
             data: Vec<CfMod>,
         }
-        for chunk in unique.chunks(500) {
-            if let Ok(body) = self
-                .request_json::<Body>("/mods", Some(json!({ "modIds": chunk, "filterPcOnly": true })))
-                .await
-            {
+        let futs: Vec<_> = unique
+            .chunks(500)
+            .map(|chunk| {
+                let body = json!({ "modIds": chunk, "filterPcOnly": true });
+                async move { self.request_json::<Body>("/mods", Some(body)).await.ok() }
+            })
+            .collect();
+        for res in join_all(futs).await {
+            if let Some(body) = res {
                 for m in body.data {
                     out.insert(m.id, m);
+                }
+            }
+        }
+        out
+    }
+
+    pub async fn get_files_by_ids(&self, file_ids: &[u64]) -> HashMap<u64, CfFile> {
+        let mut out = HashMap::new();
+        if !curseforge_available() || file_ids.is_empty() {
+            return out;
+        }
+        let unique: Vec<u64> = file_ids
+            .iter()
+            .copied()
+            .filter(|&id| id > 0)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(default)]
+            data: Vec<CfFile>,
+        }
+        let futs: Vec<_> = unique
+            .chunks(500)
+            .map(|chunk| {
+                let body = json!({ "fileIds": chunk });
+                async move {
+                    self.request_json::<Body>("/mods/files", Some(body))
+                        .await
+                        .ok()
+                }
+            })
+            .collect();
+        for res in join_all(futs).await {
+            if let Some(body) = res {
+                for f in body.data {
+                    out.insert(f.id, f);
                 }
             }
         }
@@ -1300,14 +1355,16 @@ impl CurseForgeService {
         struct Body {
             data: Option<Inner>,
         }
-        for chunk in unique.chunks(500) {
-            if let Ok(body) = self
-                .request_json::<Body>(
-                    &format!("/fingerprints/{MINECRAFT_GAME_ID}"),
-                    Some(json!({ "fingerprints": chunk })),
-                )
-                .await
-            {
+        let futs: Vec<_> = unique
+            .chunks(500)
+            .map(|chunk| {
+                let path = format!("/fingerprints/{MINECRAFT_GAME_ID}");
+                let body = json!({ "fingerprints": chunk });
+                async move { self.request_json::<Body>(&path, Some(body)).await.ok() }
+            })
+            .collect();
+        for res in join_all(futs).await {
+            if let Some(body) = res {
                 if let Some(inner) = body.data {
                     for m in inner.exact_matches {
                         if let Some(fp) = m.file.file_fingerprint {
@@ -1585,21 +1642,23 @@ impl CurseForgeService {
 
         let eff_loaders = target_loaders_for("mod", &instance.loader);
         let all_ids: Vec<u64> = dep_map.keys().copied().collect();
-        let mods_by_id = self.get_mods_by_ids(&all_ids).await;
+        let (mods_by_id, dep_files) = tokio::join!(
+            self.get_mods_by_ids(&all_ids),
+            join_all(all_ids.iter().map(|mod_id| {
+                let id_str = mod_id.to_string();
+                let gv = instance.game_version.clone();
+                let loaders = eff_loaders.clone();
+                async move {
+                    self.files_for(&id_str, Some(&gv), &loaders, false, "mod")
+                        .await
+                        .unwrap_or_default()
+                }
+            }))
+        );
         let mods_dir = PathBuf::from(&instance.directory).join("mods");
         let mut deps = Vec::new();
-        for mod_id in all_ids {
+        for (mod_id, files) in all_ids.into_iter().zip(dep_files.into_iter()) {
             let dep_type = dep_map[&mod_id];
-            let files = self
-                .files_for(
-                    &mod_id.to_string(),
-                    Some(&instance.game_version),
-                    &eff_loaders,
-                    false,
-                    "mod",
-                )
-                .await
-                .unwrap_or_default();
             let chosen = pick_file(&files);
             let m = mods_by_id.get(&mod_id);
             let slug = m.and_then(|x| x.slug.clone());
@@ -2023,17 +2082,34 @@ impl CurseForgeService {
             return out;
         }
 
-        let mut fp_by_key: HashMap<String, u32> = HashMap::new();
-        for item in items {
-            if let Ok(fp) = cf_fingerprint_cached(&item.found_path) {
-                if fp > 0 {
-                    fp_by_key.insert(format!("{}:{}", item.project_type, item.file_name), fp);
-                }
-            }
-        }
+        let fp_tasks: Vec<(String, PathBuf)> = items
+            .iter()
+            .map(|item| {
+                (
+                    format!("{}:{}", item.project_type, item.file_name),
+                    item.found_path.clone(),
+                )
+            })
+            .collect();
+        let fp_by_key: HashMap<String, u32> = tokio::task::spawn_blocking(move || {
+            parallel_map(&fp_tasks, 12, |(key, path)| {
+                cf_fingerprint_cached(path)
+                    .ok()
+                    .filter(|&fp| fp > 0)
+                    .map(|fp| (key.clone(), fp))
+            })
+            .into_iter()
+            .flatten()
+            .collect()
+        })
+        .await
+        .unwrap_or_default();
+
         let fps: Vec<u32> = fp_by_key.values().copied().collect();
         let matches = self.match_fingerprints(&fps).await;
 
+        let mut resolved_ids: Vec<Option<u64>> = Vec::with_capacity(items.len());
+        let mut unique_mod_ids: Vec<u64> = Vec::new();
         for item in items {
             let key = format!("{}:{}", item.project_type, item.file_name);
             let fp = fp_by_key.get(&key).copied().unwrap_or(0);
@@ -2042,18 +2118,147 @@ impl CurseForgeService {
                 .project_id
                 .as_deref()
                 .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
-                .map(str::to_string)
-                .or_else(|| matched.map(|m| m.id.to_string()));
-            let Some(mod_id) = mod_id else {
-                continue;
-            };
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| matched.map(|m| m.id));
+            if let Some(id) = mod_id {
+                unique_mod_ids.push(id);
+            }
+            resolved_ids.push(mod_id);
+        }
 
-            let Ok(raw_files) = self
-                .all_files_for(&mod_id, Some(&instance.game_version), false)
-                .await
-            else {
+        if unique_mod_ids.is_empty() {
+            return out;
+        }
+
+        let cf_mods = self.get_mods_by_ids(&unique_mod_ids).await;
+
+        let mut needed_file_ids: Vec<u64> = Vec::new();
+        let mut fallback_mod_ids: HashSet<u64> = HashSet::new();
+        for (idx, item) in items.iter().enumerate() {
+            let Some(mod_id) = resolved_ids[idx] else {
                 continue;
             };
+            let key = format!("{}:{}", item.project_type, item.file_name);
+            let fp = fp_by_key.get(&key).copied().unwrap_or(0);
+            let matched = if fp > 0 { matches.get(&fp) } else { None };
+            let matched_self = matched.filter(|m| m.id == mod_id);
+
+            if matched_self.is_none() {
+                if let Some(vid) = item.version_id.as_deref().and_then(|s| s.parse::<u64>().ok()) {
+                    needed_file_ids.push(vid);
+                }
+            }
+
+            if let Some(cm) = cf_mods.get(&mod_id) {
+                let existing_ids: HashSet<u64> = cm.latest_files.iter().map(|f| f.id).collect();
+                let mut found_for_gv = false;
+                for fi in &cm.latest_files_indexes {
+                    if fi.game_version.as_deref() == Some(instance.game_version.as_str()) {
+                        found_for_gv = true;
+                        if let Some(fid) = fi.file_id {
+                            if !existing_ids.contains(&fid) {
+                                needed_file_ids.push(fid);
+                            }
+                        }
+                    }
+                }
+                if !found_for_gv && item.provider == "curseforge" {
+                    let has_gv_in_latest = cm.latest_files.iter().any(|f| {
+                        f.game_versions
+                            .iter()
+                            .any(|v| v == &instance.game_version)
+                    });
+                    if !has_gv_in_latest && cm.latest_files_indexes.is_empty() {
+                        fallback_mod_ids.insert(mod_id);
+                    }
+                }
+            } else if item.provider == "curseforge" {
+                fallback_mod_ids.insert(mod_id);
+            }
+        }
+
+        let fallback_vec: Vec<u64> = fallback_mod_ids.into_iter().collect();
+        let (batch_files, fallback_pairs) = tokio::join!(
+            self.get_files_by_ids(&needed_file_ids),
+            async {
+                let gv = instance.game_version.clone();
+                stream::iter(fallback_vec)
+                    .map(|mid| {
+                        let gv_ref = gv.clone();
+                        async move {
+                            let id_str = mid.to_string();
+                            let files = self
+                                .all_files_for(&id_str, Some(&gv_ref), false)
+                                .await
+                                .unwrap_or_default();
+                            (mid, files)
+                        }
+                    })
+                    .buffer_unordered(12)
+                    .collect::<Vec<(u64, Vec<CfFile>)>>()
+                    .await
+            }
+        );
+        let fallback_files: HashMap<u64, Vec<CfFile>> = fallback_pairs.into_iter().collect();
+
+        struct PendingUpdate {
+            key: String,
+            mod_id: u64,
+            provider: String,
+            project_type: String,
+            file_name: String,
+            current_version_id: Option<String>,
+            current_version_number: Option<String>,
+            latest_file: Option<CfFile>,
+            is_newer: bool,
+            fb_loaders: Vec<String>,
+            fb_vers: Vec<String>,
+            incompatible: Option<ContentIncompatibility>,
+        }
+
+        let mut pending: Vec<PendingUpdate> = Vec::with_capacity(items.len());
+        let mut blocked_sha1s: Vec<String> = Vec::new();
+
+        for (idx, item) in items.iter().enumerate() {
+            let Some(mod_id) = resolved_ids[idx] else {
+                continue;
+            };
+            let key = format!("{}:{}", item.project_type, item.file_name);
+            let fp = fp_by_key.get(&key).copied().unwrap_or(0);
+            let matched = if fp > 0 { matches.get(&fp) } else { None };
+            let matched_self = matched
+                .filter(|m| m.id == mod_id)
+                .map(|m| m.file.clone());
+            let cm = cf_mods.get(&mod_id);
+
+            let mut by_file_id: HashMap<u64, CfFile> = HashMap::new();
+            if let Some(ref mf) = matched_self {
+                by_file_id.insert(mf.id, mf.clone());
+            }
+            if let Some(m) = cm {
+                for f in &m.latest_files {
+                    by_file_id.insert(f.id, f.clone());
+                }
+                for fi in &m.latest_files_indexes {
+                    if let Some(fid) = fi.file_id {
+                        if let Some(f) = batch_files.get(&fid) {
+                            by_file_id.insert(f.id, f.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(vid) = item.version_id.as_deref().and_then(|s| s.parse::<u64>().ok()) {
+                if let Some(f) = batch_files.get(&vid) {
+                    by_file_id.insert(f.id, f.clone());
+                }
+            }
+            if let Some(extra) = fallback_files.get(&mod_id) {
+                for f in extra {
+                    by_file_id.insert(f.id, f.clone());
+                }
+            }
+
+            let raw_files: Vec<CfFile> = by_file_id.into_values().collect();
             let usable: Vec<CfFile> = raw_files
                 .iter()
                 .filter(|f| is_usable_cf_file(f, &item.project_type))
@@ -2062,8 +2267,8 @@ impl CurseForgeService {
             if usable.is_empty() {
                 continue;
             }
-            let fb_loaders = infer_mod_loaders(&usable, None);
-            let fb_vers = infer_mod_versions(&usable, None);
+            let fb_loaders = infer_mod_loaders(&usable, cm);
+            let fb_vers = infer_mod_versions(&usable, cm);
             let base_lower = item
                 .file_name
                 .strip_suffix(".disabled")
@@ -2071,9 +2276,6 @@ impl CurseForgeService {
                 .to_lowercase();
             let item_sha1 = item.sha1.as_deref().map(str::to_lowercase);
 
-            let matched_self = matched
-                .filter(|m| m.id.to_string() == mod_id)
-                .map(|m| m.file.clone());
             let now = matched_self
                 .or_else(|| {
                     if fp > 0 {
@@ -2138,7 +2340,7 @@ impl CurseForgeService {
                 })
                 .unwrap_or(false);
 
-            let mut is_newer = latest_file
+            let is_newer = latest_file
                 .as_ref()
                 .map(|lf| {
                     !same_ver
@@ -2152,23 +2354,67 @@ impl CurseForgeService {
                 })
                 .unwrap_or(false);
 
-            let mut blocked = false;
-            let mut web_url = None;
             if is_newer {
                 if let Some(ref lf) = latest_file {
                     if lf.download_url.is_none() {
-                        let mr_has = match sha1_of(lf) {
-                            Some(s) => self.modrinth_urls_by_sha1(&[s.clone()]).await.contains_key(&s),
-                            None => false,
-                        };
+                        if let Some(s) = sha1_of(lf) {
+                            blocked_sha1s.push(s);
+                        }
+                    }
+                }
+            }
+
+            let incompatible = now.as_ref().and_then(|f| {
+                if item.project_type == "mod" {
+                    cf_incompatibility(f, instance, &fb_loaders, &fb_vers)
+                } else {
+                    None
+                }
+            });
+
+            pending.push(PendingUpdate {
+                key,
+                mod_id,
+                provider: item.provider.clone(),
+                project_type: item.project_type.clone(),
+                file_name: item.file_name.clone(),
+                current_version_id: now.as_ref().map(|f| f.id.to_string()).or_else(|| item.version_id.clone()),
+                current_version_number: now
+                    .as_ref()
+                    .map(clean_version_number)
+                    .or_else(|| item.current_version_number.clone()),
+                latest_file,
+                is_newer,
+                fb_loaders,
+                fb_vers,
+                incompatible,
+            });
+        }
+
+        let mr_fallback_urls = if blocked_sha1s.is_empty() {
+            HashMap::new()
+        } else {
+            self.modrinth_urls_by_sha1(&blocked_sha1s).await
+        };
+
+        for p in pending {
+            let mut is_newer = p.is_newer;
+            let mut blocked = false;
+            let mut web_url = None;
+            if is_newer {
+                if let Some(ref lf) = p.latest_file {
+                    if lf.download_url.is_none() {
+                        let mr_has = sha1_of(lf)
+                            .as_deref()
+                            .map(|s| mr_fallback_urls.contains_key(s))
+                            .unwrap_or(false);
                         if !mr_has {
-                            if item.provider == "modrinth" {
+                            if p.provider == "modrinth" {
                                 is_newer = false;
                             } else {
                                 blocked = true;
-                                let meta = self.get_mod(&mod_id).await;
-                                let base_web = meta
-                                    .as_ref()
+                                let base_web = cf_mods
+                                    .get(&p.mod_id)
                                     .and_then(|m| m.links.as_ref())
                                     .and_then(|l| l.website_url.as_deref());
                                 web_url = cf_file_page_url(base_web, lf.id)
@@ -2180,24 +2426,21 @@ impl CurseForgeService {
             }
 
             out.insert(
-                key,
+                p.key,
                 ContentUpdateInfo {
-                    project_id: mod_id,
-                    project_type: item.project_type.clone(),
-                    file_name: item.file_name.clone(),
-                    current_version_id: now.as_ref().map(|f| f.id.to_string()).or_else(|| item.version_id.clone()),
-                    current_version_number: now
-                        .as_ref()
-                        .map(clean_version_number)
-                        .or_else(|| item.current_version_number.clone()),
+                    project_id: p.mod_id.to_string(),
+                    project_type: p.project_type.clone(),
+                    file_name: p.file_name,
+                    current_version_id: p.current_version_id,
+                    current_version_number: p.current_version_number,
                     latest: if is_newer {
-                        latest_file.as_ref().map(|lf| {
+                        p.latest_file.as_ref().map(|lf| {
                             to_cf_version_info(
                                 lf,
                                 instance,
-                                &item.project_type,
-                                &fb_loaders,
-                                &fb_vers,
+                                &p.project_type,
+                                &p.fb_loaders,
+                                &p.fb_vers,
                                 blocked,
                                 web_url,
                             )
@@ -2205,13 +2448,7 @@ impl CurseForgeService {
                     } else {
                         None
                     },
-                    incompatible: now.as_ref().and_then(|f| {
-                        if item.project_type == "mod" {
-                            cf_incompatibility(f, instance, &fb_loaders, &fb_vers)
-                        } else {
-                            None
-                        }
-                    }),
+                    incompatible: p.incompatible,
                 },
             );
         }

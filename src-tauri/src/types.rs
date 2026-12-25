@@ -186,6 +186,8 @@ pub struct LauncherSettings {
     pub animations_enabled: bool,
     #[serde(default = "default_hundred")]
     pub animation_speed: u32,
+    #[serde(default = "default_true")]
+    pub liquid_glass: bool,
     #[serde(default)]
     pub effects: EffectsSettings,
     #[serde(default)]

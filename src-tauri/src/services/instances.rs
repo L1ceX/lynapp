@@ -671,9 +671,17 @@ impl InstanceService {
         let root = fs::canonicalize(get_instances_root()).unwrap_or_else(|_| get_instances_root());
         let target_dir = PathBuf::from(&target.directory);
         let resolved = fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
-        let root_cmp = root.to_string_lossy().to_lowercase();
-        let dir_cmp = resolved.to_string_lossy().to_lowercase();
-        if dir_cmp == root_cmp || !dir_cmp.starts_with(&root_cmp) {
+        let clean_root = root
+            .to_string_lossy()
+            .trim_start_matches("\\\\?\\")
+            .to_lowercase();
+        let clean_dir = resolved
+            .to_string_lossy()
+            .trim_start_matches("\\\\?\\")
+            .to_lowercase();
+        let root_path = Path::new(&clean_root);
+        let dir_path = Path::new(&clean_dir);
+        if dir_path == root_path || !dir_path.starts_with(root_path) {
             return Err(tr(
                 "Refusing to delete a folder outside the instances directory",
                 "Удаление отменено: папка находится вне каталога инстанций",
@@ -854,6 +862,15 @@ impl InstanceService {
         if active_account.kind != "offline" {
             if let Some(fresh) = self.auth.ensure_fresh_session(false).await {
                 active_account = fresh;
+            } else if let Some(reloaded) = self
+                .store
+                .get_data()
+                .await
+                .accounts
+                .into_iter()
+                .find(|a| a.id == active_account.id)
+            {
+                active_account = reloaded;
             }
         }
         if active_account.kind == "microsoft" {

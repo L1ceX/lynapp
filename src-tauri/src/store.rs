@@ -55,6 +55,7 @@ pub fn default_settings(app_version: &str) -> LauncherSettings {
         glow_speed: 100,
         animations_enabled: true,
         animation_speed: 100,
+        liquid_glass: true,
         effects: EffectsSettings::default(),
         active_skin_id: None,
         font_family: String::new(),

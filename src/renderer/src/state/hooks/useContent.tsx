@@ -51,6 +51,10 @@ const UPDATE_CONCURRENCY = 4;
 
 const CONTENT_SCROLL_GAP = 24;
 
+function contentKey(kind: string, fileName: string): string {
+  return `${kind}:${fileName.replace(/\.disabled$/i, "").toLowerCase()}`;
+}
+
 export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaunching" | "bootstrapRef" | "busy" | "contentTimer" | "downloadingIds" | "finishModpackToInstance" | "importMrpackByPath" | "instanceTab" | "refresh" | "say" | "selected" | "selectedId" | "selectedIdRef" | "setBootstrap" | "setBusy" | "setContentExiting" | "setDownloadingIds" | "setModpackTarget" | "setStatus" | "setTransferPct" | "t">) {
   const { assertNotLaunching, bootstrapRef, busy, contentTimer, downloadingIds, finishModpackToInstance, importMrpackByPath, instanceTab, refresh, say, selected, selectedId, selectedIdRef, setBootstrap, setBusy, setContentExiting, setDownloadingIds, setModpackTarget, setStatus, setTransferPct, t } = deps;
   const pendingSwitchRef = useRef<{ type?: ModrinthProjectType; provider?: ModProvider }>({});
@@ -326,10 +330,6 @@ export function useContent(deps: Pick<CoreState & InstancesState, "assertNotLaun
     } finally {
       endBusyOp();
     }
-  }
-
-  function contentKey(kind: string, fileName: string): string {
-    return `${kind}:${fileName.replace(/\.disabled$/i, "").toLowerCase()}`;
   }
 
   function recordFor(item: LocalContentItem): InstalledMod | undefined {

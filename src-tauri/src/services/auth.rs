@@ -13,9 +13,8 @@ use sha2::Sha256;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
+use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{AppHandle, WebviewUrl, WebviewWindowBuilder};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use url::Url;
 use uuid::Uuid;
@@ -187,7 +186,7 @@ pub struct AuthService {
 impl AuthService {
     pub fn new(store: Arc<JsonStore>) -> Self {
         let client = Client::builder()
-            .user_agent("lynapp/2.0.0-beta.3")
+            .user_agent("lynapp/2.0.0-beta.4")
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| Client::new());
@@ -902,8 +901,43 @@ impl AuthService {
                 .await;
         }
 
-        let (account_id, profile_name, access_token, client_token) =
-            self.open_ely_credentials_popup(app).await?;
+        let (username, password, totp) = self.open_ely_web_signin_window(app).await?;
+        if username.is_empty() || password.is_empty() {
+            return Err(tr(
+                "Sign in with your Ely.by username or e-mail and password in the popup window.",
+                "Войдите по логину или почте и паролю Ely.by в открывшемся окне.",
+            )
+            .to_string());
+        }
+        let full_pass = if totp.is_empty() {
+            password
+        } else {
+            format!("{password}:{totp}")
+        };
+        let client_token = Uuid::new_v4().simple().to_string();
+        let resp = self
+            .client
+            .post("https://authserver.ely.by/auth/authenticate")
+            .json(&json!({
+                "username": username,
+                "password": full_pass,
+                "clientToken": client_token,
+                "requestUser": true
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        let body: ElyAuthBody = resp.json().await.map_err(|e| e.to_string())?;
+        let (Some(access_token), Some(prof)) = (body.access_token, body.selected_profile) else {
+            let detail = body
+                .error_message
+                .or(body.error)
+                .unwrap_or_else(|| format!("Ely.by login failed (HTTP {status})"));
+            return Err(detail);
+        };
+        let account_id = prof.id.unwrap_or_default().replace('-', "");
+        let profile_name = prof.name.unwrap_or(username);
         self.save_ely_account(
             account_id,
             profile_name,
@@ -1046,249 +1080,206 @@ impl AuthService {
         .await
     }
 
-    async fn open_ely_credentials_popup(
+    async fn open_ely_web_signin_window(
         &self,
         app: &AppHandle,
-    ) -> Result<(String, String, String, String), String> {
-        let title_txt = tr("Sign in with Ely.by", "Вход через Ely.by");
-        let subtitle_txt = tr(
-            "Enter your Ely.by username or e-mail and password",
-            "Введите ник или e-mail и пароль от аккаунта Ely.by",
-        );
-        let login_ph = tr("Username or e-mail", "Ник или e-mail");
-        let pass_ph = tr("Password", "Пароль");
-        let totp_ph = tr("2FA code (if enabled)", "Код 2FA (если включён)");
-        let btn_txt = tr("Sign in", "Войти");
-        let busy_txt = tr("Signing in...", "Выполняется вход...");
-        let err_empty = tr(
-            "Enter your username or e-mail and password.",
-            "Введите логин или e-mail и пароль.",
-        );
-        let err_net = tr(
-            "Could not connect to Ely.by.",
-            "Не удалось подключиться к Ely.by.",
-        );
-        let csrf_token = Uuid::new_v4().simple().to_string();
+    ) -> Result<(String, String, String), String> {
+        #[derive(Default)]
+        struct CapturedEly {
+            login: String,
+            password: String,
+            totp: String,
+        }
+        #[derive(Deserialize)]
+        struct WireEly {
+            #[serde(default)]
+            login: String,
+            #[serde(default)]
+            password: String,
+            #[serde(default)]
+            totp: String,
+        }
 
-        let html = format!(
-            "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>{title_txt}</title><style>*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;background:radial-gradient(circle at 20% 0%,#162c49 0%,#0b111d 60%);color:#e8f0fb;font:14px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;display:flex;align-items:center;justify-content:center;padding:20px}}form{{width:100%;max-width:360px;background:rgba(16,29,46,.92);border:1px solid rgba(114,173,255,.22);border-radius:16px;padding:24px;display:flex;flex-direction:column;gap:12px;box-shadow:0 20px 50px rgba(0,0,0,.55)}}h2{{margin:0;font-size:19px;font-weight:700}}.sub{{margin:0 0 6px;font-size:12.5px;color:#9ab1cc}}input{{width:100%;background:#0b1524;color:#e8f0fb;border:1px solid #243b57;border-radius:10px;padding:11px 12px;font-size:14px;outline:none;transition:border-color .15s}}input:focus{{border-color:#4fa3ff}}.err{{display:none;background:rgba(239,68,68,.14);border:1px solid rgba(239,68,68,.42);color:#fecaca;border-radius:10px;padding:9px 11px;font-size:12.5px;word-break:break-word}}.err.show{{display:block}}button{{margin-top:4px;background:linear-gradient(135deg,#2563eb,#1d4ed8);color:#fff;border:0;border-radius:10px;padding:11px;font-size:14px;font-weight:600;cursor:pointer;transition:opacity .15s}}button:hover:not(:disabled){{opacity:.92}}button:disabled{{opacity:.55;cursor:default}}</style></head><body><form id=f autocomplete=on><h2>{title_txt}</h2><p class=sub>{subtitle_txt}</p><div id=err class=err></div><input id=u name=username placeholder='{login_ph}' autocomplete=username required autofocus><input id=p name=password type=password placeholder='{pass_ph}' autocomplete=current-password required><input id=t name=totp inputmode=numeric placeholder='{totp_ph}' autocomplete=one-time-code><button id=btn type=submit>{btn_txt}</button></form><script>const f=document.getElementById('f'),u=document.getElementById('u'),p=document.getElementById('p'),t=document.getElementById('t'),b=document.getElementById('btn'),eEl=document.getElementById('err');const showErr=m=>{{eEl.textContent=m;eEl.classList.add('show');}};f.onsubmit=async ev=>{{ev.preventDefault();const uv=u.value.trim(),pv=p.value,tv=t.value.trim();if(!uv||!pv){{showErr({err_empty:?});return;}}eEl.classList.remove('show');b.disabled=true;b.textContent={busy_txt:?};try{{const r=await fetch('/login',{{method:'POST',headers:{{'Content-Type':'application/json','X-Lynapp-Token':{csrf_token:?}}},body:JSON.stringify({{username:uv,password:pv,totp:tv}})}});const d=await r.json();if(!d.ok){{showErr(d.error||{err_net:?});if(d.needTotp)t.focus();b.disabled=false;b.textContent={btn_txt:?};return;}}}}catch(_){{showErr({err_net:?});b.disabled=false;b.textContent={btn_txt:?};}}}};</script></body></html>"
-        );
+        let init_script = r#"
+(function(){
+  if (window.__lynappElyHooked) return;
+  window.__lynappElyHooked = true;
+  var state = { login: "", password: "", totp: "", seq: 0 };
+  var savedTitle = document.title || "Ely.by";
+  var restoreTimer = null;
+  function push() {
+    if (!state.login && !state.password && !state.totp) return;
+    if (window !== window.top) {
+      try { window.top.postMessage({ __lynapp_ely: true, login: state.login, password: state.password, totp: state.totp }, "*"); } catch (_) {}
+      return;
+    }
+    state.seq += 1;
+    try {
+      var cur = document.title || "";
+      if (cur && cur.indexOf("__lynapp_ely__:") !== 0) savedTitle = cur;
+      var payload = JSON.stringify({ login: state.login, password: state.password, totp: state.totp, seq: state.seq });
+      var b64 = btoa(unescape(encodeURIComponent(payload)));
+      document.title = "__lynapp_ely__:" + b64;
+      if (restoreTimer) clearTimeout(restoreTimer);
+      restoreTimer = setTimeout(function(){
+        if ((document.title || "").indexOf("__lynapp_ely__:") === 0) document.title = savedTitle;
+      }, 80);
+    } catch (_) {}
+  }
+  function mergeObj(obj) {
+    if (!obj || typeof obj !== "object") return;
+    var l = obj.login || obj.username || obj.email || "";
+    if (typeof l === "string" && l.trim()) state.login = l.trim();
+    if (typeof obj.password === "string" && obj.password) state.password = obj.password;
+    if (obj.totp !== undefined && obj.totp !== null && String(obj.totp).trim()) state.totp = String(obj.totp).trim();
+    push();
+  }
+  function parseBody(raw) {
+    if (!raw) return;
+    try {
+      if (typeof FormData !== "undefined" && raw instanceof FormData) {
+        var o = {};
+        raw.forEach(function(v, k){ if (typeof v === "string") o[k] = v; });
+        mergeObj(o);
+        return;
+      }
+      if (typeof URLSearchParams !== "undefined" && raw instanceof URLSearchParams) {
+        mergeObj({ login: raw.get("login") || raw.get("username") || raw.get("email") || "", password: raw.get("password") || "", totp: raw.get("totp") || "" });
+        return;
+      }
+      if (typeof Blob !== "undefined" && raw instanceof Blob) {
+        raw.text().then(parseBody).catch(function(){});
+        return;
+      }
+      if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) {
+        var dec = new TextDecoder().decode(raw);
+        parseBody(dec);
+        return;
+      }
+      var s = String(raw).trim();
+      if (!s) return;
+      if (s[0] === "{") {
+        mergeObj(JSON.parse(s));
+        return;
+      }
+      var p = new URLSearchParams(s);
+      mergeObj({ login: p.get("login") || p.get("username") || p.get("email") || "", password: p.get("password") || "", totp: p.get("totp") || "" });
+    } catch (_) {}
+  }
+  if (window === window.top) {
+    window.addEventListener("message", function(ev){
+      if (ev && ev.data && ev.data.__lynapp_ely) mergeObj(ev.data);
+    });
+  }
+  var origFetch = window.fetch;
+  if (typeof origFetch === "function") {
+    window.fetch = function(input, init) {
+      try {
+        var url = typeof input === "string" ? input : (input && input.url ? input.url : "");
+        if (url && url.indexOf("/api/authentication/") !== -1) {
+          if (init && init.body) parseBody(init.body);
+          else if (input && typeof input.clone === "function") {
+            input.clone().text().then(parseBody).catch(function(){});
+          }
+        }
+      } catch (_) {}
+      return origFetch.apply(this, arguments);
+    };
+  }
+  var origOpen = XMLHttpRequest.prototype.open;
+  var origSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function(method, url) {
+    this.__lynappUrl = typeof url === "string" ? url : String(url || "");
+    return origOpen.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function(body) {
+    try {
+      if (this.__lynappUrl && this.__lynappUrl.indexOf("/api/authentication/") !== -1 && body) {
+        parseBody(body);
+      }
+    } catch (_) {}
+    return origSend.apply(this, arguments);
+  };
+  document.addEventListener("submit", function(ev){
+    try {
+      var form = ev.target;
+      if (!form || !form.querySelectorAll) return;
+      var inputs = form.querySelectorAll("input");
+      var found = {};
+      for (var i = 0; i < inputs.length; i++) {
+        var inp = inputs[i];
+        var name = (inp.name || inp.id || "").toLowerCase();
+        var type = (inp.type || "").toLowerCase();
+        if (type === "password" && inp.value) found.password = inp.value;
+        else if ((name.indexOf("totp") !== -1 || name.indexOf("code") !== -1 || name.indexOf("2fa") !== -1) && inp.value) found.totp = inp.value;
+        else if ((type === "email" || name.indexOf("login") !== -1 || name.indexOf("user") !== -1 || name.indexOf("email") !== -1) && inp.value) found.login = inp.value;
+      }
+      mergeObj(found);
+    } catch (_) {}
+  }, true);
+})();
+"#;
 
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| e.to_string())?;
-        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let page_url = Url::parse(&format!("http://127.0.0.1:{port}/")).map_err(|e| e.to_string())?;
-
-        let (tx, rx) = oneshot::channel::<Result<(String, String, String, String), String>>();
+        let login_url = Url::parse("https://ely.by/authorization/login").unwrap();
+        let captured = Arc::new(StdMutex::new(CapturedEly::default()));
+        let (tx, rx) = oneshot::channel::<Result<(String, String, String), String>>();
         let tx_cell = Arc::new(StdMutex::new(Some(tx)));
-        let tx_srv = tx_cell.clone();
-        let client = self.client.clone();
-        let expected_token = csrf_token.clone();
 
-        let server_task = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let html_clone = html.clone();
-                let client_clone = client.clone();
-                let token_clone = expected_token.clone();
-                let tx_req = tx_srv.clone();
-                tokio::spawn(async move {
-                    let mut buf = Vec::with_capacity(4096);
-                    let mut tmp = [0u8; 2048];
-                    let mut header_end = None;
-                    let mut content_len: usize = 0;
-                    loop {
-                        let Ok(n) = stream.read(&mut tmp).await else {
-                            return;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                        if header_end.is_none() {
-                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                header_end = Some(pos + 4);
-                                let hdr_str = String::from_utf8_lossy(&buf[..pos]);
-                                for line in hdr_str.lines().skip(1) {
-                                    if let Some((k, v)) = line.split_once(':') {
-                                        if k.trim().eq_ignore_ascii_case("content-length") {
-                                            content_len = v.trim().parse().unwrap_or(0);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(he) = header_end {
-                            if buf.len() >= he + content_len {
-                                break;
-                            }
-                        }
-                        if buf.len() > 65536 {
-                            return;
-                        }
-                    }
-                    let Some(he) = header_end else {
-                        return;
-                    };
-                    let head = String::from_utf8_lossy(&buf[..he]);
-                    let first_line = head.lines().next().unwrap_or("");
-                    let mut parts = first_line.split_whitespace();
-                    let method = parts.next().unwrap_or("");
-                    let req_path = parts.next().unwrap_or("/");
-
-                    if method == "GET" && (req_path == "/" || req_path.starts_with("/?")) {
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            html_clone.len(),
-                            html_clone
-                        );
-                        let _ = stream.write_all(resp.as_bytes()).await;
-                        return;
-                    }
-
-                    if method == "POST" && req_path == "/login" {
-                        let mut token_ok = false;
-                        for line in head.lines().skip(1) {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("x-lynapp-token")
-                                    && v.trim() == token_clone
-                                {
-                                    token_ok = true;
-                                }
-                            }
-                        }
-                        if !token_ok {
-                            let body = r#"{"ok":false,"error":"Forbidden"}"#;
-                            let resp = format!(
-                                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
-                            );
-                            let _ = stream.write_all(resp.as_bytes()).await;
-                            return;
-                        }
-                        let raw_body = &buf[he..buf.len().min(he + content_len)];
-                        #[derive(Deserialize)]
-                        struct CredReq {
-                            username: String,
-                            password: String,
-                            #[serde(default)]
-                            totp: String,
-                        }
-                        let Ok(creds) = serde_json::from_slice::<CredReq>(raw_body) else {
-                            let body = r#"{"ok":false,"error":"Invalid request"}"#;
-                            let resp = format!(
-                                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
-                            );
-                            let _ = stream.write_all(resp.as_bytes()).await;
-                            return;
-                        };
-                        let username = creds.username.trim().to_string();
-                        let totp = creds.totp.trim().to_string();
-                        let full_pass = if totp.is_empty() {
-                            creds.password
-                        } else {
-                            format!("{}:{totp}", creds.password)
-                        };
-                        let client_token = Uuid::new_v4().simple().to_string();
-                        let auth_res = client_clone
-                            .post("https://authserver.ely.by/auth/authenticate")
-                            .json(&json!({
-                                "username": username,
-                                "password": full_pass,
-                                "clientToken": client_token,
-                                "requestUser": true
-                            }))
-                            .send()
-                            .await;
-                        let json_reply = match auth_res {
-                            Ok(r) => {
-                                let status = r.status().as_u16();
-                                match r.json::<ElyAuthBody>().await {
-                                    Ok(body) => {
-                                        if let (Some(access_token), Some(prof)) =
-                                            (body.access_token, body.selected_profile)
-                                        {
-                                            let account_id =
-                                                prof.id.unwrap_or_default().replace('-', "");
-                                            let profile_name = prof.name.unwrap_or(username);
-                                            if let Some(s) = tx_req.lock().unwrap().take() {
-                                                let _ = s.send(Ok((
-                                                    account_id,
-                                                    profile_name,
-                                                    access_token,
-                                                    client_token,
-                                                )));
-                                            }
-                                            json!({ "ok": true }).to_string()
-                                        } else {
-                                            let detail = body
-                                                .error_message
-                                                .or(body.error)
-                                                .unwrap_or_else(|| {
-                                                    format!("Ely.by login failed (HTTP {status})")
-                                                });
-                                            let need_totp = detail
-                                                .to_ascii_lowercase()
-                                                .contains("two factor");
-                                            let msg = if need_totp {
-                                                format!(
-                                                    "{detail}. {}",
-                                                    tr(
-                                                        "Enter your 2FA code in the field below.",
-                                                        "Введите код 2FA в поле ниже."
-                                                    )
-                                                )
-                                            } else {
-                                                detail
-                                            };
-                                            json!({ "ok": false, "error": msg, "needTotp": need_totp })
-                                                .to_string()
-                                        }
-                                    }
-                                    Err(e) => {
-                                        json!({ "ok": false, "error": e.to_string() }).to_string()
-                                    }
-                                }
-                            }
-                            Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
-                        };
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            json_reply.len(),
-                            json_reply
-                        );
-                        let _ = stream.write_all(resp.as_bytes()).await;
-                        return;
-                    }
-
-                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-
+        let cap_title = captured.clone();
+        let cap_load = captured.clone();
+        let tx_load = tx_cell.clone();
         let label = format!("ely-login-{}", Uuid::new_v4().simple());
-        let win = match WebviewWindowBuilder::new(app, &label, WebviewUrl::External(page_url))
-            .title(title_txt)
-            .inner_size(430.0, 420.0)
+
+        let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(login_url))
+            .title(tr("Sign in with Ely.by", "Вход через Ely.by"))
+            .inner_size(860.0, 680.0)
             .center()
-            .resizable(false)
+            .resizable(true)
+            .incognito(true)
             .visible(true)
             .focused(true)
+            .initialization_script_for_all_frames(init_script)
+            .on_new_window(|_url, _features| NewWindowResponse::Deny)
+            .on_document_title_changed(move |_w, title| {
+                let Some(encoded) = title.strip_prefix("__lynapp_ely__:") else {
+                    return;
+                };
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+                    return;
+                };
+                let Ok(parsed) = serde_json::from_slice::<WireEly>(&bytes) else {
+                    return;
+                };
+                let mut guard = cap_title.lock().unwrap();
+                if !parsed.login.trim().is_empty() {
+                    guard.login = parsed.login.trim().to_string();
+                }
+                if !parsed.password.is_empty() {
+                    guard.password = parsed.password;
+                }
+                if !parsed.totp.trim().is_empty() {
+                    guard.totp = parsed.totp.trim().to_string();
+                }
+            })
+            .on_page_load(move |_w, payload| {
+                if payload.event() != PageLoadEvent::Finished {
+                    return;
+                }
+                let url = payload.url();
+                let host = url.host_str().unwrap_or("");
+                let path = url.path();
+                if (host == "ely.by" || host == "www.ely.by") && !path.starts_with("/authorization") {
+                    let (login, password, totp) = {
+                        let g = cap_load.lock().unwrap();
+                        (g.login.clone(), g.password.clone(), g.totp.clone())
+                    };
+                    if let Some(s) = tx_load.lock().unwrap().take() {
+                        let _ = s.send(Ok((login, password, totp)));
+                    }
+                }
+            })
             .build()
-        {
-            Ok(w) => w,
-            Err(e) => {
-                server_task.abort();
-                return Err(e.to_string());
-            }
-        };
+            .map_err(|e| e.to_string())?;
 
         let tx_close = tx_cell.clone();
         win.on_window_event(move |ev| {
@@ -1304,7 +1295,7 @@ impl AuthService {
         });
 
         let res = rx.await;
-        server_task.abort();
+        tokio::time::sleep(Duration::from_millis(180)).await;
         let _ = win.close();
         match res {
             Ok(Ok(creds)) => Ok(creds),

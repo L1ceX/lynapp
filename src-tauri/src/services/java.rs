@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub const MANAGED_MAJORS: [u32; 4] = [25, 21, 17, 8];
-const USER_AGENT: &str = "lynapp/2.0.0-beta.3";
+const USER_AGENT: &str = "lynapp/2.0.0-beta.4";
 
 static VERSION_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"version\s+"(\d+)(?:\.(\d+))?"#).unwrap());
@@ -560,14 +560,19 @@ impl JavaService {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(tr("launch cancelled", "запуск отменён").to_string());
                 }
-                let chunk = chunk_res.map_err(|e| {
+                let chunk = match chunk_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        drop(file);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(e.to_string());
+                    }
+                };
+                if let Err(e) = file.write_all(&chunk) {
+                    drop(file);
                     let _ = fs::remove_file(&tmp_path);
-                    e.to_string()
-                })?;
-                file.write_all(&chunk).map_err(|e| {
-                    let _ = fs::remove_file(&tmp_path);
-                    e.to_string()
-                })?;
+                    return Err(e.to_string());
+                }
                 received += chunk.len() as u64;
                 on_bytes(received, total);
             }
@@ -607,6 +612,10 @@ impl JavaService {
                 format!("Java archive extraction failed: {err}"),
                 format!("Не удалось распаковать архив Java: {err}"),
             ));
+        }
+        if cancel.as_ref().map(|c| c.is_cancelled()).unwrap_or(false) {
+            let _ = fs::remove_dir_all(&temp_dir);
+            return Err(tr("launch cancelled", "запуск отменён").to_string());
         }
 
         let temp_scan = temp_dir.clone();

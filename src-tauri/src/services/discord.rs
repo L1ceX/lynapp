@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const CLIENT_ID: &str = "1561667019735302184";
-const LOGO_URL: &str = "https://raw.githubusercontent.com/L1ceX/lynapp/main/build/icon.png";
+const LOGO_URL: &str = "https://raw.githubusercontent.com/L1ceX/lynapp/main/src-tauri/icons/icon.png";
 const PROJECT_URL: &str = "https://github.com/L1ceX/lynapp";
 
 #[derive(Clone)]
@@ -233,8 +233,7 @@ impl DiscordPresence {
                         },
                         "nonce": Uuid::new_v4().to_string()
                     });
-                    if write_frame(stream, 1, &frame).is_ok() {
-                        let _ = read_frame(stream);
+                    if write_frame(stream, 1, &frame).is_ok() && read_frame(stream).is_ok() {
                         let mut guard = state.blocking_lock();
                         guard.dirty = false;
                     } else {

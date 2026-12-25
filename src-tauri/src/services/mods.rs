@@ -1,7 +1,9 @@
 use crate::i18n::{tr, tr_string};
 use crate::paths::get_launcher_root;
-use crate::services::curseforge::{CfTrackedItem, CurseForgeService};
-use crate::services::hashes::{sha1_cached, write_content_manifest};
+use crate::services::curseforge::{curseforge_available, CfTrackedItem, CurseForgeService};
+use crate::services::hashes::{
+    parallel_map, sha1_and_cf_fingerprint_cached, sha1_cached, write_content_manifest,
+};
 use crate::store::JsonStore;
 use crate::types::{
     ContentIncompatibility, ContentUpdateInfo, DownloadModpackPayload, InstallModPayload,
@@ -10,6 +12,7 @@ use crate::types::{
     PrepareModInstallPayload,
 };
 use chrono::Utc;
+use futures_util::future::join_all;
 use futures_util::StreamExt;
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -24,7 +27,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-const USER_AGENT: &str = "lynapp/2.0.0-beta.3";
+const USER_AGENT: &str = "lynapp/2.0.0-beta.4";
 
 static AUX_MOD_JAR_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:^|[-_.+])(sources|javadoc|dev|deobf|preshadow)\.jar$").unwrap()
@@ -1040,10 +1043,14 @@ impl ModService {
         }
 
         let mods_dir = PathBuf::from(&instance.directory).join("mods");
+        let version_lists = join_all(
+            ids.iter()
+                .map(|pid| self.get_versions(pid, &instance, "mod", false, false)),
+        )
+        .await;
         let mut deps = Vec::new();
-        for pid in ids {
+        for (pid, list) in ids.into_iter().zip(version_lists.into_iter()) {
             let (dtype, pinned) = &dep_map[&pid];
-            let list = self.get_versions(&pid, &instance, "mod", false, false).await;
             let chosen = pinned
                 .as_deref()
                 .and_then(|vid| list.iter().find(|v| v.id == vid))
@@ -1157,43 +1164,66 @@ impl ModService {
             installed_at: String,
         }
 
-        let mut tracked = Vec::new();
-        for m in &instance.mods {
-            let pt = m.project_type.as_deref().unwrap_or("mod");
-            let Some(fnm) = m.file_name.as_deref() else {
-                continue;
-            };
-            if pt == "modpack" {
-                continue;
-            }
-            let mut dirs = vec![PathBuf::from(&instance.directory).join(content_folder(pt))];
-            if pt == "datapack" {
-                dirs.extend(target_directories(&instance, "datapack"));
-            }
-            let base = fnm.strip_suffix(".disabled").unwrap_or(fnm);
-            let candidates = [base.to_string(), fnm.to_string(), format!("{base}.disabled")];
-            let found = candidates.iter().find_map(|cand| {
-                dirs.iter()
-                    .map(|d| d.join(cand))
-                    .find(|p| p.exists())
-            });
-            let Some(found_path) = found else {
-                continue;
-            };
-            let Ok(sha1) = sha1_cached(&found_path) else {
-                continue;
-            };
-            tracked.push(Tracked {
-                provider: m.provider.clone(),
-                project_id: m.project_id.clone(),
-                version_id: m.version_id.clone(),
-                project_type: pt.to_string(),
-                file_name: fnm.to_string(),
-                found_path,
-                sha1,
-                installed_at: m.installed_at.clone(),
-            });
-        }
+        let scan_instance = instance.clone();
+        let can_cf = curseforge_available();
+        let tracked: Vec<Tracked> = tokio::task::spawn_blocking(move || {
+            let dp_dirs = target_directories(&scan_instance, "datapack");
+            let inst_root = PathBuf::from(&scan_instance.directory);
+            let candidates: Vec<(&InstalledMod, String, PathBuf)> = scan_instance
+                .mods
+                .iter()
+                .filter_map(|m| {
+                    let pt = m.project_type.as_deref().unwrap_or("mod");
+                    if pt == "modpack" {
+                        return None;
+                    }
+                    let fnm = m.file_name.as_deref()?;
+                    let base = fnm.strip_suffix(".disabled").unwrap_or(fnm);
+                    let disabled = format!("{base}.disabled");
+                    let primary_dir = inst_root.join(content_folder(pt));
+                    let find_in = |dir: &PathBuf| {
+                        [base, fnm, disabled.as_str()]
+                            .into_iter()
+                            .map(|cand| dir.join(cand))
+                            .find(|p| p.exists())
+                    };
+                    let found_path = find_in(&primary_dir).or_else(|| {
+                        if pt == "datapack" {
+                            dp_dirs.iter().find_map(find_in)
+                        } else {
+                            None
+                        }
+                    })?;
+                    Some((m, pt.to_string(), found_path))
+                })
+                .collect();
+
+            parallel_map(&candidates, 12, |(m, pt, found_path)| {
+                let sha1 = if can_cf && m.provider == "curseforge" {
+                    sha1_and_cf_fingerprint_cached(found_path)
+                        .ok()
+                        .map(|(s, _)| s)
+                } else {
+                    sha1_cached(found_path).ok()
+                }?;
+                Some(Tracked {
+                    provider: m.provider.clone(),
+                    project_id: m.project_id.clone(),
+                    version_id: m.version_id.clone(),
+                    project_type: pt.clone(),
+                    file_name: m.file_name.clone().unwrap_or_default(),
+                    found_path: found_path.clone(),
+                    sha1,
+                    installed_at: m.installed_at.clone(),
+                })
+            })
+            .into_iter()
+            .flatten()
+            .collect()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
         if tracked.is_empty() {
             return Ok(Vec::new());
         }
@@ -1222,51 +1252,62 @@ impl ModService {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let mut any_err = false;
-        let current = if !mr_hashes.is_empty() {
-            let (m, ok) = self
-                .post_version_files(
-                    "https://api.modrinth.com/v2/version_files",
-                    json!({ "hashes": mr_hashes, "algorithm": "sha1" }),
-                )
-                .await;
-            if !ok {
-                any_err = true;
-            }
-            m
-        } else {
-            HashMap::new()
-        };
 
-        let mut latest_by_hash: HashMap<String, MrVersion> = HashMap::new();
-        let types: HashSet<String> = tracked
+        let types: Vec<String> = tracked
             .iter()
             .filter(|t| t.provider == "modrinth")
             .map(|t| t.project_type.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter(|pt| !(pt == "mod" && instance.loader == "vanilla"))
             .collect();
-        for pt in types {
-            if pt == "mod" && instance.loader == "vanilla" {
-                continue;
-            }
+
+        let current_futs: Vec<_> = mr_hashes
+            .chunks(250)
+            .map(|chunk| {
+                let body = json!({ "hashes": chunk, "algorithm": "sha1" });
+                self.post_version_files("https://api.modrinth.com/v2/version_files", body)
+            })
+            .collect();
+
+        let mut update_reqs: Vec<Value> = Vec::new();
+        for pt in &types {
             let group: Vec<String> = tracked
                 .iter()
-                .filter(|t| t.provider == "modrinth" && t.project_type == pt)
+                .filter(|t| t.provider == "modrinth" && &t.project_type == pt)
                 .map(|t| t.sha1.clone())
                 .collect::<HashSet<_>>()
                 .into_iter()
                 .collect();
-            let loaders = loaders_for(&pt, &instance);
-            let (m, ok) = self
-                .post_version_files(
-                    "https://api.modrinth.com/v2/version_files/update",
-                    json!({
-                        "hashes": group,
-                        "algorithm": "sha1",
-                        "loaders": loaders,
-                        "game_versions": [instance.game_version]
-                    }),
-                )
-                .await;
+            let loaders = loaders_for(pt, &instance);
+            for chunk in group.chunks(250) {
+                update_reqs.push(json!({
+                    "hashes": chunk,
+                    "algorithm": "sha1",
+                    "loaders": loaders,
+                    "game_versions": [instance.game_version]
+                }));
+            }
+        }
+        let update_futs: Vec<_> = update_reqs
+            .into_iter()
+            .map(|body| {
+                self.post_version_files("https://api.modrinth.com/v2/version_files/update", body)
+            })
+            .collect();
+
+        let (current_parts, update_parts) = tokio::join!(join_all(current_futs), join_all(update_futs));
+
+        let mut any_err = false;
+        let mut current: HashMap<String, MrVersion> = HashMap::new();
+        for (m, ok) in current_parts {
+            if !ok {
+                any_err = true;
+            }
+            current.extend(m);
+        }
+        let mut latest_by_hash: HashMap<String, MrVersion> = HashMap::new();
+        for (m, ok) in update_parts {
             if !ok {
                 any_err = true;
             }

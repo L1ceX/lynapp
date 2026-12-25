@@ -109,7 +109,29 @@ fn decrypt_electron_v10(decoded: &[u8]) -> Result<String, String> {
 }
 
 #[cfg(windows)]
+fn encrypt_electron_v10(plain: &str) -> Option<String> {
+    use aes_gcm::aead::Aead;
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+    use rand::RngCore;
+
+    let key = read_electron_os_crypt_key()?;
+    let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ciphertext = cipher.encrypt(nonce, plain.as_bytes()).ok()?;
+    let mut payload = Vec::with_capacity(3 + 12 + ciphertext.len());
+    payload.extend_from_slice(b"v10");
+    payload.extend_from_slice(&nonce_bytes);
+    payload.extend_from_slice(&ciphertext);
+    Some(format!("{SECRET_PREFIX}{}", STANDARD.encode(payload)))
+}
+
+#[cfg(windows)]
 pub fn encrypt_secret(plain: &str) -> Result<String, String> {
+    if let Some(v10) = encrypt_electron_v10(plain) {
+        return Ok(v10);
+    }
     use std::ptr;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
@@ -159,11 +181,12 @@ pub fn decrypt_secret(cipher: &str) -> Result<(String, bool), String> {
     let decoded = STANDARD.decode(raw_b64).map_err(|e| e.to_string())?;
     if decoded.len() > 15 && (&decoded[..3] == b"v10" || &decoded[..3] == b"v11") {
         let plain = decrypt_electron_v10(&decoded)?;
-        return Ok((plain, true));
+        return Ok((plain, false));
     }
     let plain_bytes = dpapi_unprotect(&decoded)?;
     let text = String::from_utf8(plain_bytes).map_err(|e| e.to_string())?;
-    Ok((text, false))
+    let upgrade_to_v10 = read_electron_os_crypt_key().is_some();
+    Ok((text, upgrade_to_v10))
 }
 
 #[cfg(not(windows))]

@@ -233,6 +233,7 @@ fn read_raw_entries(instance_dir: &Path) -> Result<Vec<RawServerNbtEntry>, Strin
 }
 
 fn write_entries_atomic(instance_dir: &Path, entries: &[RawServerNbtEntry]) -> Result<(), String> {
+    fs::create_dir_all(instance_dir).map_err(|e| e.to_string())?;
     let file = instance_dir.join("servers.dat");
     let tmp = instance_dir.join(format!(
         "servers.dat.{}.{}.tmp",
@@ -262,10 +263,11 @@ fn to_server_entries(raw: Vec<RawServerNbtEntry>) -> Vec<ServerEntry> {
             name: item.name,
             ip: item.ip,
             icon_data_url: item.icon.map(|ic| {
-                if ic.starts_with("data:image/") {
-                    ic
+                let clean: String = ic.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+                if clean.starts_with("data:image/") {
+                    clean
                 } else {
-                    format!("data:image/png;base64,{ic}")
+                    format!("data:image/png;base64,{clean}")
                 }
             }),
         })
@@ -383,7 +385,11 @@ impl ServerService {
         };
 
         let started = Instant::now();
-        let addr = format!("{connect_host}:{connect_port}");
+        let addr = if connect_host.contains(':') {
+            format!("[{connect_host}]:{connect_port}")
+        } else {
+            format!("{connect_host}:{connect_port}")
+        };
         let mut stream = match tokio::time::timeout(Duration::from_millis(4500), TcpStream::connect(&addr)).await {
             Ok(Ok(s)) => s,
             _ => return offline,
@@ -425,10 +431,14 @@ impl ServerService {
                         let str_off = pkt_len_sz + id_sz;
                         let (str_len, str_len_sz) = decode_varint(&acc, str_off)?;
                         let json_start = str_off + str_len_sz;
-                        if acc.len() < json_start + str_len {
+                        let json_end = json_start.checked_add(str_len)?;
+                        if str_len > pkt_len || json_end > 2 * 1024 * 1024 {
+                            return None;
+                        }
+                        if acc.len() < json_end {
                             continue;
                         }
-                        return String::from_utf8(acc[json_start..json_start + str_len].to_vec()).ok();
+                        return String::from_utf8(acc[json_start..json_end].to_vec()).ok();
                     }
                 }
             }

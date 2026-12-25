@@ -1,5 +1,6 @@
 use crate::i18n::tr;
 use crate::paths::get_launcher_root;
+use crate::services::hashes::parallel_map;
 use crate::services::instances::is_java_process_alive;
 use crate::services::nbt::parse_nbt;
 use crate::services::ziputil::{create_zip_from_dir, extract_zip};
@@ -31,14 +32,16 @@ fn folder_size(dir: &Path) -> u64 {
         return 0;
     };
     for entry in entries.flatten() {
-        let p = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&p) {
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                total = total.saturating_add(folder_size(&p));
-            } else if meta.is_file() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            total = total.saturating_add(folder_size(&entry.path()));
+        } else if ft.is_file() {
+            if let Ok(meta) = entry.metadata() {
                 total = total.saturating_add(meta.len());
             }
         }
@@ -91,17 +94,19 @@ fn list_worlds_sync(instance_dir: &Path) -> Vec<WorldInfo> {
     let Ok(entries) = fs::read_dir(&saves_dir) else {
         return Vec::new();
     };
-    let mut worlds = Vec::new();
-    for entry in entries.flatten() {
-        let world_dir = entry.path();
-        if !world_dir.is_dir() {
-            continue;
-        }
+    let candidates: Vec<(PathBuf, String)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let world_dir = entry.path();
+            if !world_dir.is_dir() || !world_dir.join("level.dat").exists() {
+                return None;
+            }
+            Some((world_dir, entry.file_name().to_string_lossy().to_string()))
+        })
+        .collect();
+
+    let mut worlds: Vec<WorldInfo> = parallel_map(&candidates, 8, |(world_dir, folder_name)| {
         let level_dat = world_dir.join("level.dat");
-        if !level_dat.exists() {
-            continue;
-        }
-        let folder_name = entry.file_name().to_string_lossy().to_string();
         let mut name = folder_name.clone();
         let mut last_played: Option<String> = None;
         let mut game_mode = "survival".to_string();
@@ -161,11 +166,11 @@ fn list_worlds_sync(instance_dir: &Path) -> Vec<WorldInfo> {
             .ok()
             .map(|b| format!("data:image/png;base64,{}", STANDARD.encode(b)));
 
-        let size = folder_size(&world_dir);
-        let backups = list_backups_for_world(instance_dir, &folder_name);
+        let size = folder_size(world_dir);
+        let backups = list_backups_for_world(instance_dir, folder_name);
 
-        worlds.push(WorldInfo {
-            folder_name,
+        WorldInfo {
+            folder_name: folder_name.clone(),
             name,
             last_played,
             game_mode,
@@ -175,8 +180,8 @@ fn list_worlds_sync(instance_dir: &Path) -> Vec<WorldInfo> {
             size,
             icon_data_url,
             backups,
-        });
-    }
+        }
+    });
     worlds.sort_by(|a, b| b.last_played.cmp(&a.last_played));
     worlds
 }
@@ -333,7 +338,7 @@ impl WorldService {
                     fs::rename(&world_dir, &old).map_err(|e| e.to_string())?;
                     moved = true;
                 }
-                if let Err(e) = copy_dir_all(&tmp, &world_dir) {
+                if let Err(e) = fs::rename(&tmp, &world_dir).or_else(|_| copy_dir_all(&tmp, &world_dir)) {
                     let _ = fs::remove_dir_all(&world_dir);
                     if moved && old.exists() {
                         let _ = fs::rename(&old, &world_dir);

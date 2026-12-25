@@ -122,6 +122,7 @@ export interface LauncherSettings {
   glowSpeed: number;
   animationsEnabled: boolean;
   animationSpeed: number;
+  liquidGlass: boolean;
   effects: EffectsSettings;
   activeSkinId: string | null;
   fontFamily?: string;

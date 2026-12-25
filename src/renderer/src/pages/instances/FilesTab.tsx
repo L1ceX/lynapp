@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useDeferredValue, useMemo, useState } from "react";
 import { Download, Folder, FolderOpen, RefreshCw } from "lucide-react";
 import { Dropdown } from "../../components/Dropdown";
 import { FileRow } from "../../components/FileRow";
@@ -8,12 +8,50 @@ import { useApp } from "../../state/context";
 type FileFilter = "all" | "enabled" | "disabled" | "updates";
 
 export function FilesTab() {
-  const { busy, checkingUpdates, contentKey, dragZone, fileQuery, fileRowActions, fileSort, instanceTab, lang, localContent, openSelectedFolder, recordFor, refreshLocalContent, selected, setFileQuery, setFileSort, t, updateAll, updateInfo, updatingKeys, updateAllProgress } = useApp();
+  const { busy, checkingUpdates, contentKey, dragZone, fileQuery, fileRowActions, fileSort, instanceTab, lang, localContent, openSelectedFolder, refreshLocalContent, selected, setFileQuery, setFileSort, t, updateAll, updateInfo, updatingKeys, updateAllProgress } = useApp();
   const [filter, setFilter] = useState<FileFilter>("all");
-  if (!selected || instanceTab !== "files") return null;
+  const deferredQuery = useDeferredValue(fileQuery);
 
-  const updatableCount = Object.values(updateInfo).filter((info) => info.latest && !info.latest.distributionBlocked).length;
+  const updatableCount = useMemo(
+    () => Object.values(updateInfo).filter((info) => info.latest && !info.latest.distributionBlocked).length,
+    [updateInfo]
+  );
+
   const activeFilter: FileFilter = filter === "updates" && updatableCount === 0 ? "all" : filter;
+
+  const recordKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const mod of selected?.mods ?? []) {
+      if (mod.fileName !== undefined) {
+        keys.add(contentKey(mod.projectType ?? "mod", mod.fileName));
+      }
+    }
+    return keys;
+  }, [selected?.mods, contentKey]);
+
+  const updatingSet = useMemo(() => new Set(updatingKeys), [updatingKeys]);
+
+  const grouped = useMemo(() => {
+    if (!localContent) return null;
+    return fileGroups.map((group) => {
+      const groupItems = localContent.filter((item) => item.kind === group.id);
+      let enabledCount = 0;
+      const stateFiltered = groupItems.filter((item) => {
+        if (item.enabled) enabledCount += 1;
+        if (activeFilter === "enabled") return item.enabled;
+        if (activeFilter === "disabled") return !item.enabled;
+        if (activeFilter === "updates") {
+          const info = updateInfo[contentKey(item.kind, item.fileName)];
+          return Boolean(info?.latest && !info.latest.distributionBlocked);
+        }
+        return true;
+      });
+      const rows = filterSortFiles(stateFiltered, deferredQuery, fileSort);
+      return { group, total: groupItems.length, enabledCount, rows };
+    });
+  }, [localContent, activeFilter, updateInfo, deferredQuery, fileSort, contentKey]);
+
+  if (!selected || instanceTab !== "files") return null;
 
   return (
     <div className={dragZone === "files" ? "settings-content files-drop drop-zone" : "settings-content files-drop"} key={`files-${selected.id}`}>
@@ -40,31 +78,18 @@ export function FilesTab() {
         </div>
         <label className="sort-label">{t("Sort by:", "Сортировать по:")}<Dropdown value={t(fileSortOptions.find((option) => option.id === fileSort)?.label ?? "Name A-Z", fileSortLabelRu[fileSortOptions.find((option) => option.id === fileSort)?.label ?? ""] ?? "")} options={fileSortOptions.map((option) => t(option.label, fileSortLabelRu[option.label] ?? option.label))} ariaLabel={t("Sort files", "Сортировка файлов")} onChange={(label) => { const found = fileSortOptions.find((option) => option.label === label || t(option.label, fileSortLabelRu[option.label] ?? option.label) === label); if (found) setFileSort(found.id); }} /></label>
       </div>
-      {localContent === null ? <span className="muted">{t("Reading instance folders...", "Чтение папок инстанции...")}</span> : fileGroups.map((group) => {
-        const groupItems = localContent.filter((item) => item.kind === group.id);
-        const stateFiltered = groupItems.filter((item) => {
-          if (activeFilter === "enabled") return item.enabled;
-          if (activeFilter === "disabled") return !item.enabled;
-          if (activeFilter === "updates") {
-            const info = updateInfo[contentKey(item.kind, item.fileName)];
-            return Boolean(info?.latest && !info.latest.distributionBlocked);
-          }
-          return true;
-        });
-        const rows = filterSortFiles(stateFiltered, fileQuery, fileSort);
-        return (
-          <div key={group.id} className="file-group">
-            <div className="section-title file-group-title">
-              <span>{t(group.label, group.labelRu)} · {groupItems.filter((row) => row.enabled).length}/{groupItems.length}</span>
-              <button type="button" className="file-group-open" onClick={() => void openSelectedFolder(group.id)} title={t(`Open folder: ${group.label}`, `Открыть папку: ${group.labelRu}`)} aria-label={t(`Open folder: ${group.label}`, `Открыть папку: ${group.labelRu}`)}><FolderOpen size={14} /></button>
-            </div>
-            {rows.length ? rows.map((item) => {
-              const key = contentKey(item.kind, item.fileName);
-              return <FileRow key={item.kind + (item.world ? `:${item.world}:` : ":") + item.fileName} item={item} info={updateInfo[key]} hasRecord={(item.source === "modrinth" || item.source === "curseforge") && recordFor(item) !== undefined} updating={updatingKeys.includes(key)} busy={busy} anyUpdating={updatingKeys.length > 0} lang={lang} actions={fileRowActions} />;
-            }) : <span className="muted">{activeFilter !== "all" || fileQuery.trim() ? t("Nothing matches this filter.", "По этому фильтру ничего не найдено.") : t("Empty — drop files into the folder or install from Content.", "Пусто — закиньте файлы в папку или поставьте из контента.")}</span>}
+      {grouped === null ? <span className="muted">{t("Reading instance folders...", "Чтение папок инстанции...")}</span> : grouped.map(({ group, total, enabledCount, rows }) => (
+        <div key={group.id} className="file-group">
+          <div className="section-title file-group-title">
+            <span>{t(group.label, group.labelRu)} · {enabledCount}/{total}</span>
+            <button type="button" className="file-group-open" onClick={() => void openSelectedFolder(group.id)} title={t(`Open folder: ${group.label}`, `Открыть папку: ${group.labelRu}`)} aria-label={t(`Open folder: ${group.label}`, `Открыть папку: ${group.labelRu}`)}><FolderOpen size={14} /></button>
           </div>
-        );
-      })}
+          {rows.length ? rows.map((item) => {
+            const key = contentKey(item.kind, item.fileName);
+            return <FileRow key={item.kind + (item.world ? `:${item.world}:` : ":") + item.fileName} item={item} info={updateInfo[key]} hasRecord={(item.source === "modrinth" || item.source === "curseforge") && recordKeys.has(key)} updating={updatingSet.has(key)} busy={busy} anyUpdating={updatingKeys.length > 0} lang={lang} actions={fileRowActions} />;
+          }) : <span className="muted">{activeFilter !== "all" || deferredQuery.trim() ? t("Nothing matches this filter.", "По этому фильтру ничего не найдено.") : t("Empty — drop files into the folder or install from Content.", "Пусто — закиньте файлы в папку или поставьте из контента.")}</span>}
+        </div>
+      ))}
     </div>
   );
 }

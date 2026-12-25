@@ -83,7 +83,7 @@ export function FontPickerCard() {
       }
     }
 
-    const includeCustom = (tab === "all" || tab === "custom") && (tab === "custom" || styleFilter === "all");
+    const includeCustom = (tab === "all" || tab === "custom") && (tab === "custom" || (styleFilter === "all" && !cyrillicOnly));
     if (includeCustom) {
       for (const item of customFonts) {
         if (q && !item.name.toLowerCase().includes(q) && !item.fileName.toLowerCase().includes(q)) continue;
@@ -99,7 +99,7 @@ export function FontPickerCard() {
       }
     }
 
-    const includeSystem = (tab === "all" || tab === "system") && (tab === "system" || styleFilter === "all");
+    const includeSystem = (tab === "all" || tab === "system") && (tab === "system" || (styleFilter === "all" && !cyrillicOnly));
     if (includeSystem) {
       for (const name of systemFonts) {
         if (q && !name.toLowerCase().includes(q)) continue;

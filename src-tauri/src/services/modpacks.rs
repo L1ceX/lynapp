@@ -3,7 +3,7 @@ use crate::paths::get_launcher_root;
 use crate::services::curseforge::{
     curseforge_dependencies, CurseForgeManifest, CurseForgeService, ResolvedPackFile,
 };
-use crate::services::hashes::write_content_manifest;
+use crate::services::hashes::{parallel_map, write_content_manifest};
 use crate::services::instances::InstanceService;
 use crate::services::minecraft::MinecraftService;
 use crate::services::ziputil::{create_zip_from_dir, extract_zip};
@@ -257,14 +257,16 @@ fn dir_size(path: &Path) -> u64 {
         return 0;
     };
     for e in entries.flatten() {
-        let p = e.path();
-        if let Ok(m) = fs::symlink_metadata(&p) {
-            if m.file_type().is_symlink() {
-                continue;
-            }
-            if m.is_dir() {
-                total = total.saturating_add(dir_size(&p));
-            } else {
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            total = total.saturating_add(dir_size(&e.path()));
+        } else if ft.is_file() {
+            if let Ok(m) = e.metadata() {
                 total = total.saturating_add(m.len());
             }
         }
@@ -311,7 +313,7 @@ impl ModpackService {
         curseforge: Arc<CurseForgeService>,
     ) -> Self {
         let client = Client::builder()
-            .user_agent("lynapp/2.0.0-beta.3")
+            .user_agent("lynapp/2.0.0-beta.4")
             .timeout(Duration::from_secs(900))
             .build()
             .unwrap_or_else(|_| Client::new());
@@ -395,12 +397,17 @@ impl ModpackService {
                 });
                 cf_meta.insert(rf.path.clone(), rf);
             }
-            let overrides_name = manifest
+            let raw_overrides = manifest
                 .overrides
                 .as_deref()
                 .unwrap_or("overrides")
-                .trim_end_matches(['/', '\\'])
-                .to_string();
+                .trim()
+                .trim_end_matches(['/', '\\']);
+            let overrides_name = if raw_overrides.is_empty() {
+                "overrides".to_string()
+            } else {
+                raw_overrides.to_string()
+            };
             let index = MrpackIndex {
                 format_version: Some(1),
                 game: Some("minecraft".to_string()),
@@ -986,28 +993,34 @@ impl ModpackService {
             let Ok(entries) = fs::read_dir(&dir) else {
                 return Vec::new();
             };
-            let mut out = Vec::new();
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name == ".launcher" {
-                    continue;
-                }
-                let p = entry.path();
-                if let Ok(meta) = fs::metadata(&p) {
-                    let is_dir = meta.is_dir();
-                    let size = if is_dir { dir_size(&p) } else { meta.len() };
-                    let modified = meta
-                        .modified()
-                        .ok()
-                        .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
-                    out.push(ExportEntry {
-                        name,
-                        is_dir,
-                        size,
-                        modified,
-                    });
-                }
-            }
+            let raw: Vec<(PathBuf, String)> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name == ".launcher" {
+                        return None;
+                    }
+                    Some((entry.path(), name))
+                })
+                .collect();
+            let mut out: Vec<ExportEntry> = parallel_map(&raw, 8, |(p, name)| {
+                let meta = fs::metadata(p).ok()?;
+                let is_dir = meta.is_dir();
+                let size = if is_dir { dir_size(p) } else { meta.len() };
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
+                Some(ExportEntry {
+                    name: name.clone(),
+                    is_dir,
+                    size,
+                    modified,
+                })
+            })
+            .into_iter()
+            .flatten()
+            .collect();
             out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
             out
         })
@@ -1232,10 +1245,15 @@ impl ModpackService {
             fs::write(tmp.join("modrinth.index.json"), idx_text).map_err(|e| e.to_string())?;
 
             let stage = PathBuf::from(format!("{}.{}.zip", out_pb.to_string_lossy(), std::process::id()));
-            create_zip_from_dir(&tmp, &stage, true, |_, _| true)?;
-            let _ = fs::remove_file(&out_pb);
-            fs::rename(&stage, &out_pb).map_err(|e| e.to_string())?;
+            let pack_res = create_zip_from_dir(&tmp, &stage, true, |_, _| true).and_then(|_| {
+                let _ = fs::remove_file(&out_pb);
+                fs::rename(&stage, &out_pb).map_err(|e| e.to_string())
+            });
             let _ = fs::remove_dir_all(&tmp);
+            if let Err(e) = pack_res {
+                let _ = fs::remove_file(&stage);
+                return Err(e);
+            }
             Ok::<String, String>(out_pb.to_string_lossy().to_string())
         })
         .await

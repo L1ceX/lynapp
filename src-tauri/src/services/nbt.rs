@@ -163,7 +163,10 @@ impl<'a> Reader<'a> {
         decode_mutf8(bytes)
     }
 
-    fn read_payload(&mut self, tag: u8) -> Result<NbtValue, String> {
+    fn read_payload(&mut self, tag: u8, depth: usize) -> Result<NbtValue, String> {
+        if depth > 512 {
+            return Err("NBT nesting depth exceeded".to_string());
+        }
         match tag {
             1 => Ok(NbtValue::Byte(self.read_u8()? as i8)),
             2 => Ok(NbtValue::Short(self.read_i16()?)),
@@ -173,8 +176,8 @@ impl<'a> Reader<'a> {
             6 => Ok(NbtValue::Double(self.read_f64()?)),
             7 => {
                 let len = self.read_i32()?;
-                if len < 0 {
-                    return Err("Negative byte array".to_string());
+                if len < 0 || (len as usize) > 16_000_000 || (len as usize) > self.buf.len().saturating_sub(self.pos) {
+                    return Err("Invalid byte array length".to_string());
                 }
                 Ok(NbtValue::ByteArray(self.read_bytes(len as usize)?.to_vec()))
             }
@@ -182,12 +185,12 @@ impl<'a> Reader<'a> {
             9 => {
                 let elem_type = self.read_u8()?;
                 let len = self.read_i32()?;
-                if len < 0 || len > 1_000_000 {
+                if len < 0 || len > 1_000_000 || (elem_type != 0 && (len as usize) > self.buf.len().saturating_sub(self.pos)) {
                     return Err("Invalid NBT list length".to_string());
                 }
                 let mut out = Vec::with_capacity(len as usize);
                 for _ in 0..len {
-                    out.push(self.read_payload(elem_type)?);
+                    out.push(self.read_payload(elem_type, depth + 1)?);
                 }
                 Ok(NbtValue::List(out))
             }
@@ -199,15 +202,15 @@ impl<'a> Reader<'a> {
                         break;
                     }
                     let name = self.read_string()?;
-                    let val = self.read_payload(t)?;
+                    let val = self.read_payload(t, depth + 1)?;
                     map.insert(name, val);
                 }
                 Ok(NbtValue::Compound(map))
             }
             11 => {
                 let len = self.read_i32()?;
-                if len < 0 {
-                    return Err("Negative int array".to_string());
+                if len < 0 || (len as usize) > 16_000_000 || (len as usize).saturating_mul(4) > self.buf.len().saturating_sub(self.pos) {
+                    return Err("Invalid int array length".to_string());
                 }
                 let mut out = Vec::with_capacity(len as usize);
                 for _ in 0..len {
@@ -217,8 +220,8 @@ impl<'a> Reader<'a> {
             }
             12 => {
                 let len = self.read_i32()?;
-                if len < 0 {
-                    return Err("Negative long array".to_string());
+                if len < 0 || (len as usize) > 16_000_000 || (len as usize).saturating_mul(8) > self.buf.len().saturating_sub(self.pos) {
+                    return Err("Invalid long array length".to_string());
                 }
                 let mut out = Vec::with_capacity(len as usize);
                 for _ in 0..len {
@@ -246,7 +249,7 @@ pub fn parse_nbt(raw: &[u8]) -> Result<HashMap<String, NbtValue>, String> {
         return Err("Root NBT tag is not a compound".to_string());
     }
     let _ = reader.read_string()?;
-    match reader.read_payload(10)? {
+    match reader.read_payload(10, 0)? {
         NbtValue::Compound(m) => Ok(m),
         _ => Err("Invalid root compound".to_string()),
     }
